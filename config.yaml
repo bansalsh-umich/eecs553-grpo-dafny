@@ -23,3 +23,5 @@ training:
   ckpt_save_interval: 100
   eval_interval: 10
   memory_efficient_adamw: false
+reward:
+  dafny_binary_path: "dafny"
