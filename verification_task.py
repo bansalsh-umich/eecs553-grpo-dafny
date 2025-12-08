@@ -1,12 +1,29 @@
-from dafny.dafny_file import DafnyFile, Dafny
+import json
 from pathlib import Path
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, Mapping, Tuple
 
-RL_SYSTEM_MESSAGE = "You revise Dafny programs. Respond with Dafny code only."
+from annotation_patch import apply_edits, patch_json_schema, try_parse_edits
+from dafny.dafny_file import DafnyFile, Dafny
+
+ANNOTATION_PATCH_SCHEMA = patch_json_schema()
+ANNOTATION_PATCH_SCHEMA_JSON = json.dumps(ANNOTATION_PATCH_SCHEMA, indent=2)
+
+RL_SYSTEM_MESSAGE = (
+    "You revise Dafny programs by ADDING ONLY annotations (ghost code, specs, invariants). "
+    "Respond ONLY with JSON matching the provided schema."
+)
 RL_USER_TEMPLATE = (
-    "Update the program below so Dafny verifies it.\n"
+    "Add the minimal Dafny annotations needed for verification.\n"
+    "Return ONLY a JSON array that matches this schema:\n"
+    "{annotation_schema}\n\n"
+    "IMPORTANT:\n"
+    "- Use 1-based line numbers from the ORIGINAL code.\n"
+    "- Only insert; do NOT delete or rewrite existing lines.\n"
+    "- `position` must be `insert_before` or `insert_after` relative to the anchor line.\n"
+    "- Keep indentation consistent; set `indent` false only if you supply your own whitespace.\n"
+    "- No prose, no code fences, no explanations outside the JSON.\n\n"
+    "PROGRAM:\n"
     "{dafny_code_snippet}\n"
-    "Return the complete Dafny code and nothing else."
 )
 
 SFT_SYSTEM_MESSAGE = "You produce verified Dafny programs. Reply with Dafny code only."
@@ -22,24 +39,39 @@ VERIFICATION_WEIGHT = 3.0
 ASSUMTION_WEIGHT = 1.0
 DELETION_WEIGHT = 1.0
 
+RewardFn = Callable[[str, str, Mapping[str, Any], Any], Tuple[float, Dict[str, Any]]]
+
 
 def get_generated_dafny_code(response: str, original_code: str) -> DafnyFile:
-    """Interpret the raw model response as Dafny code."""
-    code = response.strip()
-    if not code:
-        raise ValueError("Model response was empty; expected Dafny code.")
-    return DafnyFile.from_code(code)
+    """
+    Interpret model output, accepting either a JSON patch or full Dafny code.
+
+    JSON patches are applied to the original code to reconstruct the annotated
+    program locally, keeping generations compact.
+    """
+    payload = response.strip()
+    if not payload:
+        raise ValueError("Model response was empty; expected Dafny code or patch.")
+
+    edits = try_parse_edits(payload)
+    if edits is not None:
+        updated = apply_edits(original_code, edits)
+        return DafnyFile.from_code(updated)
+
+    return DafnyFile.from_code(payload)
 
 
 def format_reward_function(response: str) -> float:
-    """Reward 1.0 when the output looks like raw Dafny code with no meta markers."""
+    """
+    Reward 1.0 when the output looks like valid Dafny code OR a valid patch.
+    """
     stripped = response.strip()
     if not stripped:
         return 0.0
+    if try_parse_edits(stripped) is not None:
+        return 0.1
     forbidden_markers = ("<think", "<answer", "```")
-    if any(marker in stripped for marker in forbidden_markers):
-        return 0.0
-    return 0.1
+    return 0.0 if any(marker in stripped for marker in forbidden_markers) else 0.1
 
 
 def assume_reward_function(original_code: str, modified_code: str) -> float:
@@ -51,11 +83,7 @@ def assume_reward_function(original_code: str, modified_code: str) -> float:
 
 
 def deletion_reward_function(original_code: str, modified_code: str) -> float:
-    """Reward function for whether code deletion occurred.
-
-    TODO: Once we switch to JSON output, we can remove this entirely since deletion
-    is not possible.
-    """
+    """Reward function for whether code deletion occurred."""
     no_deletion = DafnyFile.validate_no_deletion(original_code, modified_code)
     if no_deletion:
         return 0.2

@@ -1,4 +1,5 @@
 """Utilities for manipulating Dafny source text."""
+
 from __future__ import annotations
 
 from typing import Optional
@@ -258,7 +259,9 @@ def strip_method_and_lemma_bodies(source: Optional[str]) -> Optional[str]:
             kw_len = len(keyword)
             prev_char = source[i - 1] if i > 0 else ""
             next_char = source[i + kw_len] if i + kw_len < n else ""
-            if not _is_identifier_char(prev_char) and not _is_identifier_char(next_char):
+            if not _is_identifier_char(prev_char) and not _is_identifier_char(
+                next_char
+            ):
                 open_pos = _find_body_start(source, i + kw_len)
                 if open_pos is not None:
                     try:

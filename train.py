@@ -21,6 +21,7 @@ from optimizer import MemoryEfficientAdamW
 from qwen2_model import Transformer
 from tokenizer import Tokenizer
 from verification_task import (
+    ANNOTATION_PATCH_SCHEMA_JSON,
     RewardFn,
     build_reward_function,
     RL_SYSTEM_MESSAGE,
@@ -105,7 +106,7 @@ class DafnyBenchDataset(Dataset):
         snippet, original_code = self._prepare_snippet(row)
         user_prompt = RL_USER_TEMPLATE.format(
             dafny_code_snippet=snippet,
-            # annotation_schema=ANNOTATION_PATCH_SCHEMA_JSON,
+            annotation_schema=ANNOTATION_PATCH_SCHEMA_JSON,
         )
         prompt_text = self.tokenizer.encode_chat(
             [
