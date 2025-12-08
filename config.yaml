@@ -18,9 +18,11 @@ training:
   weight_decay: 0.0
   betas: [0.9, 0.999]
   ckpt_dir: "ckpt"
+  max_checkpoints_to_keep: 3
   log_dir: "logs"
   skip_unfinished_episodes: false
   ckpt_save_interval: 100
+  resume_from_latest: true
   eval_interval: 10
   memory_efficient_adamw: false
 reward:

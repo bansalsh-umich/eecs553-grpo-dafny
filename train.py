@@ -156,6 +156,72 @@ class DafnyBenchDataset(Dataset):
         return minibatch, metadata
 
 
+def _sorted_checkpoints(ckpt_dir: Path) -> List[Path]:
+    return sorted(ckpt_dir.glob("ckpt_*.pt"))
+
+
+def _prune_old_checkpoints(ckpt_dir: Path, max_to_keep: Optional[int]) -> None:
+    if max_to_keep is None or max_to_keep <= 0:
+        return
+    ckpt_files = _sorted_checkpoints(ckpt_dir)
+    if len(ckpt_files) <= max_to_keep:
+        return
+    for old_ckpt in ckpt_files[:-max_to_keep]:
+        try:
+            old_ckpt.unlink()
+        except FileNotFoundError:
+            # Another process may have already removed it.
+            continue
+
+
+def _save_checkpoint(
+    model: Transformer,
+    optimizer: MemoryEfficientAdamW,
+    step: int,
+    ckpt_dir: Path,
+    max_to_keep: Optional[int],
+    extra: Optional[Mapping[str, Any]] = None,
+) -> Path:
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = ckpt_dir / f"ckpt_{step:06d}.pt"
+    payload: Dict[str, Any] = {
+        "step": step,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+    }
+    if extra:
+        payload.update(extra)
+    torch.save(payload, ckpt_path)
+    _prune_old_checkpoints(ckpt_dir, max_to_keep)
+    return ckpt_path
+
+
+def _load_checkpoint_if_available(
+    ckpt_dir: Path,
+    model: Transformer,
+    optimizer: MemoryEfficientAdamW,
+    resume: bool,
+) -> int:
+    if not resume:
+        return 1
+    ckpt_files = _sorted_checkpoints(ckpt_dir)
+    if not ckpt_files:
+        return 1
+    latest_ckpt = ckpt_files[-1]
+    checkpoint = torch.load(latest_ckpt, map_location="cpu")
+    model_state = checkpoint.get("model_state_dict")
+    optimizer_state = checkpoint.get("optimizer_state_dict")
+    if model_state is None:
+        # Backward compatibility for checkpoints that only stored the model weights.
+        model_state = checkpoint
+    model.load_state_dict(model_state)
+    if optimizer_state is not None:
+        optimizer.load_state_dict(optimizer_state)
+    start_step = int(checkpoint.get("step", 0)) + 1
+    print(f"Resumed from {latest_ckpt} (step {start_step - 1})")
+    return max(start_step, 1)
+
+
 def evaluate(
     model: Transformer,
     tokenizer: Tokenizer,
@@ -258,11 +324,19 @@ def main(config_path: str):
         enabled=config["training"]["memory_efficient_adamw"],
     )
 
-    start_time = time.time()
+    max_checkpoints_to_keep = config["training"].get("max_checkpoints_to_keep")
+    resume_from_latest = config["training"].get("resume_from_latest", True)
     ckpt_dir = Path(config["training"]["ckpt_dir"])
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    start_step = _load_checkpoint_if_available(
+        ckpt_dir=ckpt_dir,
+        model=model,
+        optimizer=optimizer,
+        resume=resume_from_latest,
+    )
+    start_time = time.time()
 
-    for step, (batch, metadata) in enumerate(train_dataloader, start=1):
+    for step, (batch, metadata) in enumerate(train_dataloader, start=start_step):
         print(f"\rStep {step}", flush=True, end="")
         responses = rollout(
             model=model,
@@ -365,8 +439,14 @@ def main(config_path: str):
             tb_writer.add_text(f"text_{i}", f"<pre>{text}</pre>", step)
 
         if step % config["training"]["ckpt_save_interval"] == 0:
-            output_file = ckpt_dir / f"ckpt_{step:06d}.pt"
-            torch.save(model.state_dict(), output_file)
+            output_file = _save_checkpoint(
+                model=model,
+                optimizer=optimizer,
+                step=step,
+                ckpt_dir=ckpt_dir,
+                max_to_keep=max_checkpoints_to_keep,
+                extra={"config": config},
+            )
             print(f"Saved checkpoint to {output_file}")
 
 
