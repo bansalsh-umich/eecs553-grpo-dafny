@@ -2,7 +2,7 @@ import dataclasses
 import gc
 import math
 from collections import defaultdict
-from typing import Any, Tuple, Dict, List
+from typing import Any, Mapping, Sequence, Tuple, Dict, List
 
 import numpy as np
 import torch
@@ -60,6 +60,7 @@ def _coerce_reward_output(
 def rollout(
     model: Transformer,
     batch: Minibatch,
+    batch_metadata: Sequence[Mapping[str, Any]],
     tokenizer: Tokenizer,
     max_gen_len: int,
     num_answer_per_question: int,

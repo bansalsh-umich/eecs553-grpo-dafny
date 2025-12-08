@@ -3,52 +3,196 @@ import time
 from argparse import ArgumentParser
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
+import polars as pl
 import torch
 import yaml
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard.writer import SummaryWriter
 
-from countdown_task import CountdownTasksDataset, reward_function
+from dafny.dafny_file import Dafny
+from dafny.dafny_utils import strip_method_and_lemma_bodies
+from data_types import Minibatch
+from get_data import DEFAULT_SAVE_PATH, load_saved_dafnybench_data
 from grpo import rollout, update_policy
 from optimizer import MemoryEfficientAdamW
 from qwen2_model import Transformer
 from tokenizer import Tokenizer
+from verification_task import (
+    RewardFn,
+    build_reward_function,
+    RL_SYSTEM_MESSAGE,
+    RL_USER_TEMPLATE,
+)
 
 
-def evaluate(model, tokenizer, device, dtype, config):
-    test_dataset = CountdownTasksDataset(
-        data_path=config["data"]["path"],
-        tokenizer=tokenizer,
-        split="test",
-        test_size=config["data"]["test_size"],
+def _resolve_dataframe(path: Path) -> pl.DataFrame:
+    """Return a DafnyBench DataFrame, falling back to the cached parquet."""
+    candidate_paths: List[Path] = []
+    if path.is_file():
+        candidate_paths.append(path)
+    elif path.is_dir():
+        candidate_paths.append(path / "dafnybench.parquet")
+    if DEFAULT_SAVE_PATH not in candidate_paths:
+        candidate_paths.append(DEFAULT_SAVE_PATH)
+
+    for candidate in candidate_paths:
+        if candidate.exists():
+            return load_saved_dafnybench_data(candidate)
+
+    raise FileNotFoundError(
+        f"Could not locate DafnyBench parquet at {path} or {DEFAULT_SAVE_PATH}"
     )
+
+
+def _safe_strip_body(source: Optional[str]) -> Optional[str]:
+    if not isinstance(source, str):
+        return None
+    try:
+        return strip_method_and_lemma_bodies(source)
+    except ValueError:
+        return source
+
+
+class DafnyBenchDataset(Dataset):
+    """Torch dataset that prepares DafnyBench prompts for GRPO training."""
+
+    def __init__(
+        self,
+        data_path: str,
+        tokenizer: Tokenizer,
+        split: str = "train",
+        test_size: int = 128,
+    ):
+        super().__init__()
+        dataframe = _resolve_dataframe(Path(data_path))
+        self.tokenizer = tokenizer
+        self.data = self._select_split(dataframe, split, test_size)
+        if self.data.height == 0:
+            raise ValueError(f"No DafnyBench rows found for split '{split}'.")
+
+    def _select_split(
+        self, df: pl.DataFrame, split: str, test_size: int
+    ) -> pl.DataFrame:
+        total_rows = df.height
+        if total_rows == 0 or test_size <= 0:
+            return df
+
+        clamped = min(test_size, total_rows)
+        if split == "train" and clamped < total_rows:
+            return df.slice(0, total_rows - clamped)
+        if split == "test":
+            return df.slice(total_rows - clamped, clamped)
+        return df
+
+    def __len__(self) -> int:
+        return self.data.height
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        row = self.data.row(idx, named=True)
+        prompt_text, metadata = self._build_prompt(row)
+        tokens = self.tokenizer.tokenize(prompt_text)
+        return {
+            "prompt": prompt_text,
+            "prompt_tokens": tokens.tokens,
+            "prompt_token_ids": tokens.ids,
+            "metadata": metadata,
+        }
+
+    def _build_prompt(self, row: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
+        snippet, original_code = self._prepare_snippet(row)
+        user_prompt = RL_USER_TEMPLATE.format(
+            dafny_code_snippet=snippet,
+            # annotation_schema=ANNOTATION_PATCH_SCHEMA_JSON,
+        )
+        prompt_text = self.tokenizer.encode_chat(
+            [
+                {"role": "system", "content": RL_SYSTEM_MESSAGE},
+                {"role": "user", "content": user_prompt},
+            ]
+        )
+        metadata = {
+            "id": row.get("id"),
+            "original_code": original_code or snippet,
+        }
+        return prompt_text, metadata
+
+    def _prepare_snippet(self, row: Mapping[str, Any]) -> Tuple[str, str]:
+        header = row.get("header")
+        unannotated_body = row.get("body")
+        unimplemented = row.get("unimplemented_body")
+        annotated = row.get("annotated_body")
+
+        primary_body = (
+            unannotated_body
+            or unimplemented
+            or _safe_strip_body(annotated)
+            or annotated
+            or ""
+        )
+        snippet_parts = [
+            part.strip()
+            for part in (header, primary_body)
+            if isinstance(part, str) and part.strip()
+        ]
+        if not snippet_parts and isinstance(annotated, str):
+            snippet_parts = [annotated.strip()]
+        snippet = "\n\n".join(snippet_parts)
+        original_code = unannotated_body or snippet
+        return snippet, original_code
+
+    @staticmethod
+    def collate_fn(
+        batch: Sequence[Dict[str, Any]],
+    ) -> Tuple[Minibatch, List[Mapping[str, Any]]]:
+        minibatch = Minibatch(
+            prompts=[item["prompt"] for item in batch],
+            prompt_tokens=[item["prompt_tokens"] for item in batch],
+            prompt_token_ids=[item["prompt_token_ids"] for item in batch],
+        )
+        metadata = [item["metadata"] for item in batch]
+        return minibatch, metadata
+
+
+def evaluate(
+    model: Transformer,
+    tokenizer: Tokenizer,
+    device: torch.device,
+    dtype: torch.dtype,
+    config: Mapping[str, Any],
+    dataset: DafnyBenchDataset,
+    reward_function: RewardFn,
+) -> float:
     generator = torch.Generator(device=device)
-    # We reduce the batch size by half as we want to
-    # generate twice as long trajectories.
+    batch_size = max(1, config["training"]["batch_size"] // 2)
     dataloader = DataLoader(
-        test_dataset,
+        dataset,
         shuffle=False,
-        collate_fn=CountdownTasksDataset.collate_fn,
+        collate_fn=DafnyBenchDataset.collate_fn,
         generator=generator,
-        batch_size=config["training"]["batch_size"] // 2,
+        batch_size=batch_size,
         drop_last=False,
     )
-    success = []
-    for batch in dataloader:
-        episodes = rollout(
+    verification_scores: List[float] = []
+    for batch, metadata in dataloader:
+        responses = rollout(
             model=model,
             tokenizer=tokenizer,
             batch=batch,
+            batch_metadata=metadata,
             max_gen_len=config["training"]["max_gen_len"] * 2,
             num_answer_per_question=1,
             reward_function=reward_function,
             device=device,
             dtype=dtype,
         )
-        success.extend([episode.reward_info["answer_reward"] for episode in episodes])
-    return np.mean(success)
+        verification_scores.extend(
+            response.reward_components.get("verification_reward", 0.0)
+            for response in responses
+        )
+    return float(np.mean(verification_scores)) if verification_scores else 0.0
 
 
 def main(config_path: str):
@@ -69,23 +213,39 @@ def main(config_path: str):
     NUM_QUESTIONS_PER_BATCH = config["training"]["num_questions_per_batch"]
     NUM_ANSWERS_PER_QUESTION = BATCH_SIZE // NUM_QUESTIONS_PER_BATCH
 
+    reward_cfg = config.get("reward", {})
+    dafny_binary_path = reward_cfg.get("dafny_binary_path")
+    if not dafny_binary_path:
+        raise ValueError(
+            "Missing 'reward.dafny_binary_path' in config; required for verification."
+        )
+    reward_function = build_reward_function(dafny_binary_path)
+
     current_time = datetime.now().strftime(r"%Y%m%d-%H%M%S")
     tb_writer = SummaryWriter(log_dir=f"{config['training']['log_dir']}/{current_time}")
     tokenizer = Tokenizer(str(pretrained_model_path / "tokenizer.json"))
 
-    train_dataset = CountdownTasksDataset(
-        data_path=config["data"]["path"],
+    data_path = config["data"]["path"]
+    train_dataset = DafnyBenchDataset(
+        data_path=data_path,
         tokenizer=tokenizer,
         split="train",
+        test_size=config["data"]["test_size"],
+    )
+    test_dataset = DafnyBenchDataset(
+        data_path=data_path,
+        tokenizer=tokenizer,
+        split="test",
         test_size=config["data"]["test_size"],
     )
     generator = torch.Generator(device=device)
     train_dataloader = DataLoader(
         train_dataset,
         shuffle=True,
-        collate_fn=CountdownTasksDataset.collate_fn,
+        collate_fn=DafnyBenchDataset.collate_fn,
         generator=generator,
         batch_size=NUM_QUESTIONS_PER_BATCH,
+        drop_last=False,
     )
 
     model = Transformer.from_pretrained(pretrained_model_path, device=device).train()
@@ -102,11 +262,13 @@ def main(config_path: str):
     ckpt_dir = Path(config["training"]["ckpt_dir"])
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    for step, batch in enumerate(train_dataloader, start=1):
-        episodes = rollout(
+    for step, (batch, metadata) in enumerate(train_dataloader, start=1):
+        print(f"\rStep {step}", flush=True, end="")
+        responses = rollout(
             model=model,
             tokenizer=tokenizer,
             batch=batch,
+            batch_metadata=metadata,
             max_gen_len=config["training"]["max_gen_len"],
             num_answer_per_question=NUM_ANSWERS_PER_QUESTION,
             reward_function=reward_function,
@@ -114,70 +276,94 @@ def main(config_path: str):
             dtype=dtype,
         )
         if config["training"]["skip_unfinished_episodes"]:
-            episodes = [episode for episode in episodes if episode.is_finished]
+            responses = [response for response in responses if response.is_complete]
+        if not responses:
+            continue
         results = update_policy(
             model=model,
             optimizer=optimizer,
-            episodes=episodes,
+            responses=responses,
             micro_batch_size=config["training"]["micro_batch_size"],
             pad_token_id=tokenizer.pad_token_id,
             max_grad_norm=config["training"]["max_grad_norm"],
             device=device,
             dtype=dtype,
         )
-        torch.cuda.synchronize()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
         end_time = time.time()
         duration = end_time - start_time
         start_time = end_time
 
-        # compute and log important metrics
-        reward = [episode.reward for episode in episodes]
-        formatted_reward = [
-            episode.reward_info["format_reward"] for episode in episodes
+        rewards = [response.reward for response in responses]
+        format_scores = [
+            response.reward_components.get("format_reward", 0.0)
+            for response in responses
         ]
-        answer_reward = [episode.reward_info["answer_reward"] for episode in episodes]
-        num_finished_episodes = sum(episode.is_finished for episode in episodes)
-        mean_reward = np.mean(reward)
-        std_reward = np.std(reward)
-        success_rate = np.mean(answer_reward)
-        format_reward = np.mean(formatted_reward)
+        verification_scores = [
+            response.reward_components.get("verification_reward", 0.0)
+            for response in responses
+        ]
+        assumption_scores = [
+            response.reward_components.get("assumption_reward", 0.0)
+            for response in responses
+        ]
+        deletion_scores = [
+            response.reward_components.get("deletion_reward", 0.0)
+            for response in responses
+        ]
+        num_finished = sum(response.is_complete for response in responses)
+        mean_reward = float(np.mean(rewards))
+        std_reward = float(np.std(rewards))
+        verification_rate = float(np.mean(verification_scores))
+        format_reward = float(np.mean(format_scores))
+        assumption_reward = float(np.mean(assumption_scores))
+        deletion_reward = float(np.mean(deletion_scores))
         grad_norm = results["grad_norm"]
         entropy = results["entropy"]
         lr = optimizer.param_groups[0]["lr"]
         loss = results["loss"]
         mean_response_len = np.mean(
-            [len(episode.generated_token_ids) for episode in episodes]
+            [len(response.generated_token_ids) for response in responses]
         )
         print(
             f"\rStep {step}, mean_reward: {mean_reward:.2f}, "
-            f"train success_rate: {success_rate:.2f}, "
+            f"verification_rate: {verification_rate:.2f}, "
             f"grad_norm: {grad_norm:.2f}, duration: {duration:.2f}, "
-            f"num_finished_episodes: {num_finished_episodes}, "
+            f"num_finished_responses: {num_finished}, "
             f"mean_response_len: {mean_response_len:.2f}, "
             f"entropy: {entropy:.2f}"
         )
         if step % config["training"]["eval_interval"] == 0:
-            eval_success_rate = evaluate(model, tokenizer, device, dtype, config)
-            print(f"\rEval success rate: {eval_success_rate:.2f}" + " " * 100)
+            eval_success_rate = evaluate(
+                model=model,
+                tokenizer=tokenizer,
+                device=device,
+                dtype=dtype,
+                config=config,
+                dataset=test_dataset,
+                reward_function=reward_function,
+            )
+            print(f"\rEval verification rate: {eval_success_rate:.2f}" + " " * 100)
             tb_writer.add_scalar("success_rate/eval", eval_success_rate, step)
 
         tb_writer.add_scalar("loss", loss, step)
         tb_writer.add_scalar("mean_reward", mean_reward, step)
         tb_writer.add_scalar("std_reward", std_reward, step)
-        tb_writer.add_scalar("success_rate/train", success_rate, step)
+        tb_writer.add_scalar("success_rate/train", verification_rate, step)
         tb_writer.add_scalar("format_reward", format_reward, step)
+        tb_writer.add_scalar("assumption_reward", assumption_reward, step)
+        tb_writer.add_scalar("deletion_reward", deletion_reward, step)
         tb_writer.add_scalar("grad_norm", grad_norm, step)
         tb_writer.add_scalar("duration", duration, step)
-        tb_writer.add_scalar("num_finished_episodes", num_finished_episodes, step)
+        tb_writer.add_scalar("num_finished_responses", num_finished, step)
         tb_writer.add_scalar("learning_rate", lr, step)
         tb_writer.add_scalar("mean_response_len", mean_response_len, step)
         tb_writer.add_scalar("entropy", entropy, step)
-        for i, episode in enumerate(episodes):
-            # TensorBoard treats text as markdown.
-            text = html.escape(episode.text)
+        for i, response in enumerate(responses):
+            text = html.escape(response.full_text)
             tb_writer.add_text(f"text_{i}", f"<pre>{text}</pre>", step)
 
-        # save checkpoint
         if step % config["training"]["ckpt_save_interval"] == 0:
             output_file = ckpt_dir / f"ckpt_{step:06d}.pt"
             torch.save(model.state_dict(), output_file)
