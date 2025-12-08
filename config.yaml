@@ -21,7 +21,7 @@ training:
   max_checkpoints_to_keep: 3
   log_dir: "logs"
   skip_unfinished_episodes: false
-  ckpt_save_interval: 100
+  ckpt_save_interval: 1
   resume_from_latest: true
   eval_interval: 10
   memory_efficient_adamw: false
