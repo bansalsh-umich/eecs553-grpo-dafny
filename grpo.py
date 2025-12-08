@@ -2,34 +2,78 @@ import dataclasses
 import gc
 import math
 from collections import defaultdict
-from typing import Callable, List
+from typing import Any, Tuple, Dict, List
 
 import numpy as np
 import torch
 
-from data_types import Episode, MiniBatch
+from data_types import Response, Minibatch
 from qwen2_model import Transformer
 from tokenizer import Tokenizer
+
+from verification_task import RewardFn
+
+
+def _coerce_reward_output(
+    reward_output: Any,
+) -> Tuple[float, Dict[str, Any]]:
+    """Normalize reward function outputs into (reward, info) form.
+
+    TODO: make this function unnecessary by fixing reward_function return type
+    """
+    reward_value: float
+    reward_info: Dict[str, Any]
+    if isinstance(reward_output, tuple) and len(reward_output) == 2:
+        reward_value = float(reward_output[0])
+        reward_info = dict(reward_output[1] or {})
+    elif isinstance(reward_output, dict):
+        reward_value = float(reward_output.get("reward", 0.0))
+        reward_info = dict(reward_output.get("reward_info", {}))
+        # If reward_info empty but dict contains raw metrics, reuse them.
+        if not reward_info:
+            reward_info = {
+                k: v
+                for k, v in reward_output.items()
+                if k not in {"reward", "reward_info"}
+            }
+    else:
+        raise TypeError(
+            "Reward function must return either (value, info) tuple or "
+            "a dict containing 'reward'/'reward_info' keys."
+        )
+
+    # Ensure expected component names are always populated for logging.
+    if "verification_reward" not in reward_info:
+        reward_info["verification_reward"] = reward_info.get("verification", 0.0)
+    if "format_reward" not in reward_info:
+        reward_info["format_reward"] = reward_info.get("format", 0.0)
+    if "assumption_reward" not in reward_info:
+        reward_info["assumption_reward"] = reward_info.get("assume", 0.0)
+    if "deletion_reward" not in reward_info:
+        reward_info["deletion_reward"] = reward_info.get("deletion", 0.0)
+    if "compilation_reward" not in reward_info and "compilation" in reward_info:
+        reward_info["compilation_reward"] = reward_info.get("compilation", 0.0)
+    return reward_value, reward_info
 
 
 @torch.no_grad()
 def rollout(
     model: Transformer,
-    batch: MiniBatch,
+    batch: Minibatch,
     tokenizer: Tokenizer,
     max_gen_len: int,
     num_answer_per_question: int,
-    reward_function: Callable,
+    reward_function: RewardFn,
     device: torch.device,
     dtype: torch.dtype,
-) -> List[Episode]:
+) -> List[Response]:
     end_token = tokenizer.eos_token
     end_token_id = tokenizer.eos_token_id
     pad_token_id = tokenizer.pad_token_id
-    prefix_token_ids = batch.prefix_token_ids
-    bsz = len(batch.prefix) * num_answer_per_question
-    min_prompt_len = min(len(t) for t in prefix_token_ids)
-    max_prompt_len = max(len(t) for t in prefix_token_ids)
+    prompt_token_ids = batch.prompt_token_ids
+    bsz = len(batch.prompts) * num_answer_per_question
+    min_prompt_len = min(len(t) for t in prompt_token_ids)
+    max_prompt_len = max(len(t) for t in prompt_token_ids)
     total_len = max_gen_len + max_prompt_len
     model.init_kv_cache(
         max_batch_size=bsz,
@@ -38,7 +82,7 @@ def rollout(
         dtype=dtype,
     )
     tokens = torch.full((bsz, total_len), pad_token_id, dtype=torch.long, device=device)
-    for k, t in enumerate(prefix_token_ids):
+    for k, t in enumerate(prompt_token_ids):
         offset = k * num_answer_per_question
         for i in range(num_answer_per_question):
             tokens[offset + i, : len(t)] = torch.tensor(
@@ -52,7 +96,7 @@ def rollout(
 
     for cur_pos in range(min_prompt_len, total_len):
         print(
-            f"\r* Generating trajectories: {cur_pos-min_prompt_len:>4d}/{total_len-min_prompt_len:>4d}",
+            f"\r* Generating trajectories: {cur_pos - min_prompt_len:>4d}/{total_len - min_prompt_len:>4d}",
             flush=True,
             end="",
         )
@@ -80,54 +124,56 @@ def rollout(
     is_finished_list = is_finished.tolist()
     tokens_list = tokens.tolist()
 
-    # prepare the output episodes
-    episodes = []
+    # prepare the output responses
+    responses: List[Response] = []
     for i in range(bsz // num_answer_per_question):
         for j in range(num_answer_per_question):
             idx = i * num_answer_per_question + j
-            generated_token_ids = tokens_list[idx][len(batch.prefix_token_ids[i]) :]
+            generated_token_ids = tokens_list[idx][len(batch.prompt_token_ids[i]) :]
             # remove padding tokens
             if pad_token_id in generated_token_ids:
                 generated_token_ids = generated_token_ids[
                     : generated_token_ids.index(pad_token_id)
                 ]
             generated_text = tokenizer.detokenize(generated_token_ids)
-            rewards = reward_function(
+            reward_output = reward_function(
+                prompt=batch.prompts[i],
                 response=generated_text,
-                numbers=batch.numbers[i],
-                target=batch.target[i],
+                metadata=batch_metadata[i],
                 end_token=end_token,
             )
-            episode = Episode(
-                prefix=batch.prefix[i],
-                text=batch.prefix[i] + generated_text,
-                prefix_token_ids=batch.prefix_token_ids[i],
-                prefix_tokens=batch.prefix_tokens[i],
+            reward_value, reward_info = _coerce_reward_output(reward_output)
+            response = Response(
+                prompt=batch.prompts[i],
+                full_text=batch.prompts[i] + generated_text,
+                completion_text=generated_text,
+                prompt_token_ids=batch.prompt_token_ids[i],
+                prompt_tokens=batch.prompt_tokens[i],
                 generated_token_ids=generated_token_ids,
-                is_finished=is_finished_list[idx],
-                reward=rewards["reward"],
-                reward_info=rewards["reward_info"],
+                is_complete=is_finished_list[idx],
+                reward=reward_value,
+                reward_components=reward_info,
             )
-            episodes.append(episode)
+            responses.append(response)
     # clear the output line
     print("\r", end=" " * 100, flush=True)
-    return episodes
+    return responses
 
 
-def normalize_rewards_per_group(episodes: List[Episode]) -> List[Episode]:
-    """Normalize rewards per group. A group is defined by the prefix."""
+def normalize_rewards_per_group(responses: List[Response]) -> List[Response]:
+    """Normalize rewards per group. A group is defined by the prompt."""
     groups = defaultdict(list)
-    for episode in episodes:
-        groups[tuple(episode.prefix)].append(episode)
+    for response in responses:
+        groups[response.prompt].append(response)
     output = []
     for group in groups.values():
         group_rewards = [item.reward for item in group]
         mean_reward = np.mean(group_rewards)
         std_reward = np.std(group_rewards)
-        for episode in group:
-            normalized_reward = (episode.reward - mean_reward) / (std_reward + 1e-4)
-            episode = dataclasses.replace(episode, reward=normalized_reward)
-            output.append(episode)
+        for response in group:
+            normalized_reward = (response.reward - mean_reward) / (std_reward + 1e-4)
+            response = dataclasses.replace(response, reward=normalized_reward)
+            output.append(response)
     return output
 
 
@@ -140,7 +186,7 @@ def compute_entropy(logits: torch.Tensor) -> torch.Tensor:
 def update_policy(
     model,
     optimizer,
-    episodes: List[Episode],
+    responses: List[Response],
     micro_batch_size: int,
     pad_token_id: int,
     max_grad_norm: float,
@@ -148,39 +194,39 @@ def update_policy(
     dtype: torch.dtype,
 ):
     """Update the policy using the GRPO algorithm."""
-    episodes = normalize_rewards_per_group(episodes)
-    # sort episodes by token length for efficient (micro-)batching
-    episodes.sort(key=lambda x: len(x.prefix_token_ids) + len(x.generated_token_ids))
-    num_micro_batches = math.ceil(len(episodes) / micro_batch_size)
-    num_target_tokens = sum(len(episode.generated_token_ids) for episode in episodes)
+    responses = normalize_rewards_per_group(responses)
+    # sort responses by token length for efficient (micro-)batching
+    responses.sort(key=lambda x: len(x.prompt_token_ids) + len(x.generated_token_ids))
+    num_micro_batches = math.ceil(len(responses) / micro_batch_size)
+    num_target_tokens = sum(len(response.generated_token_ids) for response in responses)
     entropy = 0.0
 
-    for i in range(0, len(episodes), micro_batch_size):
+    for i in range(0, len(responses), micro_batch_size):
         print(
-            f"\r* Computing policy gradient: {i:>2d}/{len(episodes):>2d}",
+            f"\r* Computing policy gradient: {i:>2d}/{len(responses):>2d}",
             flush=True,
             end="",
         )
-        j = min(i + micro_batch_size, len(episodes))
-        batch_episodes = episodes[i:j]
+        j = min(i + micro_batch_size, len(responses))
+        batch_responses = responses[i:j]
         batch_lengths = [
-            len(episode.prefix_token_ids) + len(episode.generated_token_ids)
-            for episode in batch_episodes
+            len(response.prompt_token_ids) + len(response.generated_token_ids)
+            for response in batch_responses
         ]
         batch_max_length = max(batch_lengths)
         batch_token_ids = [
-            episode.prefix_token_ids
-            + episode.generated_token_ids
+            response.prompt_token_ids
+            + response.generated_token_ids
             + [pad_token_id] * (batch_max_length - batch_lengths[i])
-            for i, episode in enumerate(batch_episodes)
+            for i, response in enumerate(batch_responses)
         ]
         batch_masks = [
-            [0] * len(episode.prefix_token_ids)
-            + [1] * len(episode.generated_token_ids)
+            [0] * len(response.prompt_token_ids)
+            + [1] * len(response.generated_token_ids)
             + [0] * (batch_max_length - batch_lengths[i])
-            for i, episode in enumerate(batch_episodes)
+            for i, response in enumerate(batch_responses)
         ]
-        batch_advantages = [episode.reward for episode in batch_episodes]
+        batch_advantages = [response.reward for response in batch_responses]
         batch_token_ids = torch.tensor(batch_token_ids, device=device, dtype=torch.long)
         batch_masks = torch.tensor(batch_masks, device=device, dtype=torch.bool)
         batch_advantages = torch.tensor(

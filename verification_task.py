@@ -90,9 +90,9 @@ def build_reward_function(dafny_binary: Path) -> RewardFn:
     dafny = Dafny(dafny_binary)
 
     def reward_fn(
-        prompt: str, response: str, metadata: Dict[str, Any]
+        prompt: str, response: str, metadata: Dict[str, Any], end_token: int = 0
     ) -> Tuple[float, Dict[str, Any]]:
-        # TODO: Clean this up
+        # TODO: Clean this up, use end token correctly
         original_code = metadata.get("original_code", prompt)
         # print("completion: ", completion)
         # print("original_code: ", original_code)
