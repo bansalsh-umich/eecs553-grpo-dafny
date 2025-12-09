@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import json
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Tuple
@@ -106,7 +107,13 @@ def verification_reward_function(dafny_file: DafnyFile, dafny: Dafny) -> float:
     return 0.0
 
 
-RewardFn = Callable[[str, str, Dict[str, Any]], Tuple[float, Dict[str, Any]]]
+
+@dataclass
+class RewardOutput:
+    reward: float
+    metadata: Dict[str, Any]
+
+RewardFn = Callable[[str, str, Dict[str, Any]], RewardOutput]
 
 
 def build_reward_function(dafny_binary: Path) -> RewardFn:
@@ -119,78 +126,56 @@ def build_reward_function(dafny_binary: Path) -> RewardFn:
 
     def reward_fn(
         prompt: str, response: str, metadata: Dict[str, Any], end_token: int = 0
-    ) -> Tuple[float, Dict[str, Any]]:
+    ) -> RewardOutput:
         # TODO: Clean this up, use end token correctly
         original_code = metadata.get("original_code", prompt)
-        # print("completion: ", completion)
-        # print("original_code: ", original_code)
+        reward = 0.0
+        reward_metadata = {
+            "compilation": 0.0,
+            "verification": 0.0,
+            "format": 0.0,
+            "assume": 0.0,
+            "deletion": 0.0,
+        }
+
         try:
             dafny_file: DafnyFile = get_generated_dafny_code(response, original_code)
         except ValueError as exc:
             print(f"Error interpreting Dafny output: {exc}")
             # Invalid code → no verification, but return formatting score.
             format_score = format_reward_function(response)
-            components = {
-                "compilation": 0.0,
-                "verification": 0.0,
-                "format": float(format_score),
-                "assume": 0.0,
-                "deletion": 0.0,
-            }
-            return 0.0, components
+            reward_metadata["format"] = float(format_score)
+            reward += format_score
+            return RewardOutput(reward=reward, metadata=reward_metadata)
 
         generated_code = dafny_file.get_code() or ""
         original_code = metadata.get("original_code", prompt)
 
         # first check if it is formatted
         format_score = format_reward_function(response)
+        reward += FORMAT_WEIGHT * format_score
+        reward_metadata["format"] = float(format_score)
         if format_score < 0.1:
-            components = {
-                "compilation": 0.0,
-                "verification": 0.0,
-                "format": float(format_score),
-                "assume": 0.0,
-                "deletion": 0.0,
-            }
-            return 0.0, components
+            return RewardOutput(reward=reward, metadata=reward_metadata)
 
         assume_score = assume_reward_function(original_code, generated_code)
-        print(f"Assume score: {assume_score}")
+        reward += ASSUMTION_WEIGHT * assume_score
+        reward_metadata["assume"] = float(assume_score)
 
         deletion_score = deletion_reward_function(original_code, generated_code)
-        print(f"Deletion score: {deletion_score}")
+        reward += DELETION_WEIGHT * deletion_score
+        reward_metadata["deletion"] = float(deletion_score)
 
         compile_score = compile_reward_function(dafny_file, dafny)
-        print(f"Compile score: {compile_score}")
+        reward += COMPILE_WEIGHT * compile_score
+        reward_metadata["compilation"] = float(compile_score)
+
         if compile_score < 1.0:
-            components: Dict[str, Any] = {
-                "compilation": float(compile_score),
-                "verification": 0.0,
-                "format": float(format_score),
-                "assume": float(assume_score),
-                "deletion": float(deletion_score),
-            }
+            return RewardOutput(reward=reward, metadata=reward_metadata)
 
         verification_score = verification_reward_function(dafny_file, dafny)
-        print(f"Verification score: {verification_score}")
-        # format_score = format_reward_function(completion)
-        # print(f"Format score: {format_score}")
-        components: Dict[str, Any] = {
-            "compilation": float(compile_score),
-            "verification": float(verification_score),
-            "format": float(format_score),
-            "assume": float(assume_score),
-            "deletion": float(deletion_score),
-        }
-
-        # Main scalar reward is verification; other components are logged for analysis.
-        return (
-            FORMAT_WEIGHT * format_score
-            + COMPILE_WEIGHT * compile_score
-            + VERIFICATION_WEIGHT * verification_score
-            + ASSUMTION_WEIGHT * assume_score
-            + DELETION_WEIGHT * deletion_score,
-            components,
-        )
+        reward += VERIFICATION_WEIGHT * verification_score
+        reward_metadata["verification"] = float(verification_score)
+        return RewardOutput(reward=reward, metadata=reward_metadata)
 
     return reward_fn
