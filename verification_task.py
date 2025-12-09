@@ -2,28 +2,28 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Tuple
 
-from annotation_patch import apply_edits, patch_json_schema, try_parse_edits
+from annotation_patch import apply_edits, DafnyAnnotationList, try_parse_edits
 from dafny.dafny_file import DafnyFile, Dafny
 
-ANNOTATION_PATCH_SCHEMA = patch_json_schema()
-ANNOTATION_PATCH_SCHEMA_JSON = json.dumps(ANNOTATION_PATCH_SCHEMA, indent=2)
-
-RL_SYSTEM_MESSAGE = (
-    "You revise Dafny programs by ADDING ONLY annotations (ghost code, specs, invariants). "
-    "Respond ONLY with JSON matching the provided schema."
-)
-RL_USER_TEMPLATE = (
-    "Add the minimal Dafny annotations needed for verification.\n"
-    "Return ONLY a JSON array that matches this schema:\n"
-    "{annotation_schema}\n\n"
-    "IMPORTANT:\n"
-    "- Use 1-based line numbers from the ORIGINAL code.\n"
-    "- Only insert; do NOT delete or rewrite existing lines.\n"
-    "- `position` must be `insert_before` or `insert_after` relative to the anchor line.\n"
-    "- Keep indentation consistent; set `indent` false only if you supply your own whitespace.\n"
-    "- No prose, no code fences, no explanations outside the JSON.\n\n"
-    "PROGRAM:\n"
-    "{dafny_code_snippet}\n"
+RL_PROMPT = (
+    "An interaction between a user and an expert mathematician / Dafny programmer. "
+    "The user provides a Dafny program with no or incomplete annotations that fails to verify. The expert "
+    "explains what annotations are missing and provides a JSON \"patch\" to fix the program. "
+    "The JSON patch is an array of objects with the following fields:\n"
+    f"JSON SCHEMA:\n{json.dumps(DafnyAnnotationList.model_json_schema(), indent=2)}\n"
+    "STRICT RULES:\n"
+    "* No prose, comments, code fences, or backticks inside <json>...</json> tags.\n"
+    "* Each annotation's `content` field is a single Dafny annotation line (no newlines, no indentation).\n"
+    "* Use 1-based line numbers and specify the line *before* which the annotation is inserted.\n"
+    "* Multiple annotations may share the same line number (apply in listed order).\n\n"
+   "The reasoning process and json output are enclosed within <think> </think> and <json> </json> tags, "
+    "respectively, i.e., <think> reasoning process here </think> <json> [JSON array ONLY] </json>. The annotations must be "
+    "necessary and sufficient to make the program verify. "
+    "User:"
+    "```"
+    "{dafny_body}\n"
+    "```"
+    "Expert Mathematician/Dafny Programmer: <think>"
 )
 
 SFT_SYSTEM_MESSAGE = "You produce verified Dafny programs. Reply with Dafny code only."

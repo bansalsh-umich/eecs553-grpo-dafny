@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import html
 import time
 from argparse import ArgumentParser
@@ -12,21 +13,20 @@ import yaml
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard.writer import SummaryWriter
 
-from dafny.dafny_file import Dafny
 from dafny.dafny_utils import strip_method_and_lemma_bodies
 from data_types import Minibatch
-from get_data import DEFAULT_SAVE_PATH, load_saved_dafnybench_data
+from get_data import (
+    DEFAULT_SAVE_PATH,
+    load_saved_dafnybench_data,
+    load_dafnybench_data,
+    save_dafnybench_data,
+)
 from grpo import rollout, update_policy
 from optimizer import MemoryEfficientAdamW
 from qwen2_model import Transformer
 from tokenizer import Tokenizer
-from verification_task import (
-    ANNOTATION_PATCH_SCHEMA_JSON,
-    RewardFn,
-    build_reward_function,
-    RL_SYSTEM_MESSAGE,
-    RL_USER_TEMPLATE,
-)
+from verification_task import RewardFn, build_reward_function, RL_PROMPT
+from enum import Enum
 
 
 def _resolve_dataframe(path: Path) -> pl.DataFrame:
@@ -43,6 +43,14 @@ def _resolve_dataframe(path: Path) -> pl.DataFrame:
         if candidate.exists():
             return load_saved_dafnybench_data(candidate)
 
+    # try to download the data
+    try:
+        data = load_dafnybench_data()
+        save_dafnybench_data(data, path)
+        return data
+    except Exception:
+        pass
+
     raise FileNotFoundError(
         f"Could not locate DafnyBench parquet at {path} or {DEFAULT_SAVE_PATH}"
     )
@@ -57,14 +65,18 @@ def _safe_strip_body(source: Optional[str]) -> Optional[str]:
         return source
 
 
-class DafnyBenchDataset(Dataset):
+class DafnyAnnotatorDataset(Dataset):
     """Torch dataset that prepares DafnyBench prompts for GRPO training."""
+
+    class Split(Enum):
+        TRAIN = "train"
+        TEST = "test"
 
     def __init__(
         self,
         data_path: str,
         tokenizer: Tokenizer,
-        split: str = "train",
+        split: Split,
         test_size: int = 128,
     ):
         super().__init__()
@@ -75,16 +87,17 @@ class DafnyBenchDataset(Dataset):
             raise ValueError(f"No DafnyBench rows found for split '{split}'.")
 
     def _select_split(
-        self, df: pl.DataFrame, split: str, test_size: int
+        self, df: pl.DataFrame, split: Split, test_size: int
     ) -> pl.DataFrame:
+        """Select train or test split from the DataFrame."""
         total_rows = df.height
         if total_rows == 0 or test_size <= 0:
             return df
 
         clamped = min(test_size, total_rows)
-        if split == "train" and clamped < total_rows:
+        if split == DafnyAnnotatorDataset.Split.TRAIN and clamped < total_rows:
             return df.slice(0, total_rows - clamped)
-        if split == "test":
+        if split == DafnyAnnotatorDataset.Split.TEST:
             return df.slice(total_rows - clamped, clamped)
         return df
 
@@ -93,56 +106,32 @@ class DafnyBenchDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         row = self.data.row(idx, named=True)
-        prompt_text, metadata = self._build_prompt(row)
-        tokens = self.tokenizer.tokenize(prompt_text)
+        prompt_components = self._build_prompt(row)
+        tokens = self.tokenizer.tokenize(prompt_components.prompt_text)
         return {
-            "prompt": prompt_text,
+            "prompt": prompt_components.prompt_text,
             "prompt_tokens": tokens.tokens,
             "prompt_token_ids": tokens.ids,
-            "metadata": metadata,
+            "metadata": prompt_components.metadata,
         }
 
-    def _build_prompt(self, row: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
-        snippet, original_code = self._prepare_snippet(row)
-        user_prompt = RL_USER_TEMPLATE.format(
-            dafny_code_snippet=snippet,
-            annotation_schema=ANNOTATION_PATCH_SCHEMA_JSON,
-        )
-        prompt_text = self.tokenizer.encode_chat(
-            [
-                {"role": "system", "content": RL_SYSTEM_MESSAGE},
-                {"role": "user", "content": user_prompt},
-            ]
-        )
-        metadata = {
+    @dataclass
+    class PromptComponents:
+        prompt_text: str
+        metadata: Dict[str, Any]
+
+    def _build_prompt(self, row: Dict[str, Any]) -> PromptComponents:
+        code = row.get("body") or ""
+        unimplemented = row.get("unimplemented_body") or ""
+        metadata: Dict[str, Any] = {
             "id": row.get("id"),
-            "original_code": original_code or snippet,
+            "unimplemented_body": unimplemented,
         }
-        return prompt_text, metadata
-
-    def _prepare_snippet(self, row: Mapping[str, Any]) -> Tuple[str, str]:
-        header = row.get("header")
-        unannotated_body = row.get("body")
-        unimplemented = row.get("unimplemented_body")
-        annotated = row.get("annotated_body")
-
-        primary_body = (
-            unannotated_body
-            or unimplemented
-            or _safe_strip_body(annotated)
-            or annotated
-            or ""
+        return DafnyAnnotatorDataset.PromptComponents(
+            prompt_text=RL_PROMPT.format(dafny_body=code),
+            metadata=metadata,
         )
-        snippet_parts = [
-            part.strip()
-            for part in (header, primary_body)
-            if isinstance(part, str) and part.strip()
-        ]
-        if not snippet_parts and isinstance(annotated, str):
-            snippet_parts = [annotated.strip()]
-        snippet = "\n\n".join(snippet_parts)
-        original_code = unannotated_body or snippet
-        return snippet, original_code
+
 
     @staticmethod
     def collate_fn(
@@ -229,7 +218,7 @@ def evaluate(
     device: torch.device,
     dtype: torch.dtype,
     config: Mapping[str, Any],
-    dataset: DafnyBenchDataset,
+    dataset: DafnyAnnotatorDataset,
     reward_function: RewardFn,
 ) -> float:
     generator = torch.Generator(device=device)
@@ -237,7 +226,7 @@ def evaluate(
     dataloader = DataLoader(
         dataset,
         shuffle=False,
-        collate_fn=DafnyBenchDataset.collate_fn,
+        collate_fn=DafnyAnnotatorDataset.collate_fn,
         generator=generator,
         batch_size=batch_size,
         drop_last=False,
@@ -293,13 +282,13 @@ def main(config_path: str):
     tokenizer = Tokenizer(str(pretrained_model_path / "tokenizer.json"))
 
     data_path = config["data"]["path"]
-    train_dataset = DafnyBenchDataset(
+    train_dataset = DafnyAnnotatorDataset(
         data_path=data_path,
         tokenizer=tokenizer,
         split="train",
         test_size=config["data"]["test_size"],
     )
-    test_dataset = DafnyBenchDataset(
+    test_dataset = DafnyAnnotatorDataset(
         data_path=data_path,
         tokenizer=tokenizer,
         split="test",
@@ -309,7 +298,7 @@ def main(config_path: str):
     train_dataloader = DataLoader(
         train_dataset,
         shuffle=True,
-        collate_fn=DafnyBenchDataset.collate_fn,
+        collate_fn=DafnyAnnotatorDataset.collate_fn,
         generator=generator,
         batch_size=NUM_QUESTIONS_PER_BATCH,
         drop_last=False,

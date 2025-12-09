@@ -15,8 +15,14 @@ from dataclasses import dataclass
 from typing import Iterable, List, Literal, Optional, Sequence
 import json
 
+from pydantic import BaseModel, RootModel
 
-EditPosition = Literal["insert_before", "insert_after"]
+class DafnyAnnotation(BaseModel):
+    line: int
+    content: str
+
+class DafnyAnnotationList(RootModel[List[DafnyAnnotation]]):
+    pass
 
 
 @dataclass(frozen=True)
@@ -77,23 +83,9 @@ def patch_json_schema() -> dict:
                     "minimum": 1,
                     "description": "1-based line number in the original Dafny code.",
                 },
-                "position": {
-                    "type": "string",
-                    "enum": ["insert_before", "insert_after"],
-                    "description": "Where to insert relative to `line`.",
-                },
                 "content": {
                     "type": "string",
                     "description": "Annotation text to insert. May be multi-line.",
-                },
-                "indent": {
-                    "type": "boolean",
-                    "description": "If true, match indentation of the anchor line.",
-                    "default": True,
-                },
-                "note": {
-                    "type": "string",
-                    "description": "Optional human-readable rationale; ignored by the applier.",
                 },
             },
         },
