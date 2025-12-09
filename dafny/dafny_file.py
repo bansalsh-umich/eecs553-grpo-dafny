@@ -55,19 +55,6 @@ class DafnyFile:
         self.code = code
 
     @staticmethod
-    def validate_no_assume(original: str, modified: str) -> bool:
-        """Returns True if no new 'assume' statements were added in the modified code."""
-        # find all lines with 'assume' in them, and make sure the lines are
-        # identical
-        original_lines = [
-            line.strip() for line in original.splitlines() if "assume" in line
-        ]
-        modified_lines = [
-            line.strip() for line in modified.splitlines() if "assume" in line
-        ]
-        return original_lines == modified_lines
-
-    @staticmethod
     def validate_no_deletion(original: str, modified: str) -> bool:
         """Validates that the modified code does not delete any lines from the
         original code."""
@@ -105,6 +92,7 @@ class Dafny:
                         str(f.name),
                         "--verification-time-limit",
                         str(timeout_seconds),
+                        "--allow-warnings",
                     ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -137,7 +125,7 @@ class Dafny:
             try:
                 # run the Dafny compiler without verification
                 proc = subprocess.run(
-                    [str(self.dafny_path), "/noVerify", str(f.name)],
+                    [str(self.dafny_path), "resolve", str(f.name), "--allow-warnings"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,

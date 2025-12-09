@@ -10,6 +10,7 @@ dependencies = [
     "pandas>=2.2.3",
     "polars>=1.35.2",
     "pyarrow>=19.0.1",
+    "pydantic>=2.12.5",
     "pyyaml>=6.0.2",
     "safetensors>=0.5.3",
     "tensorboard>=2.19.0",

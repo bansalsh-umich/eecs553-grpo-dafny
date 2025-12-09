@@ -1,15 +1,22 @@
 from dataclasses import dataclass
 import json
+import re
+
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Tuple
+from typing import Any, Callable, Dict, Mapping, Sequence, Tuple
 
-from annotation_patch import apply_edits, DafnyAnnotationList, try_parse_edits
+from annotation_patch import (
+    DafnyAnnotation,
+    apply_edits,
+    DafnyAnnotationList,
+)
 from dafny.dafny_file import DafnyFile, Dafny
+import re
 
-RL_PROMPT = (
+RL_SYSTEM_PROMPT = (
     "An interaction between a user and an expert mathematician / Dafny programmer. "
     "The user provides a Dafny program with no or incomplete annotations that fails to verify. The expert "
-    "explains what annotations are missing and provides a JSON \"patch\" to fix the program. "
+    'explains what annotations are missing and provides a JSON "patch" to fix the program. '
     "The JSON patch is an array of objects with the following fields:\n"
     f"JSON SCHEMA:\n{json.dumps(DafnyAnnotationList.model_json_schema(), indent=2)}\n"
     "STRICT RULES:\n"
@@ -17,14 +24,12 @@ RL_PROMPT = (
     "* Each annotation's `content` field is a single Dafny annotation line (no newlines, no indentation).\n"
     "* Use 1-based line numbers and specify the line *before* which the annotation is inserted.\n"
     "* Multiple annotations may share the same line number (apply in listed order).\n\n"
-   "The reasoning process and json output are enclosed within <think> </think> and <json> </json> tags, "
+    "The reasoning process and json output are enclosed within <think> </think> and <json> </json> tags, "
     "respectively, i.e., <think> reasoning process here </think> <json> [JSON array ONLY] </json>. The annotations must be "
-    "necessary and sufficient to make the program verify. "
-    "User:"
-    "```"
-    "{dafny_body}\n"
-    "```"
-    "Expert Mathematician/Dafny Programmer: <think>"
+    "necessary and sufficient to make the program verify. After you close the </json> tag, the end token follows immediately.\n\n"
+)
+RL_USER_PROMPT = (
+    "User:\n```\n{dafny_body}\n```\nExpert Mathematician/Dafny Programmer: <think>"
 )
 
 SFT_SYSTEM_MESSAGE = "You produce verified Dafny programs. Reply with Dafny code only."
@@ -40,55 +45,60 @@ VERIFICATION_WEIGHT = 3.0
 ASSUMTION_WEIGHT = 1.0
 DELETION_WEIGHT = 1.0
 
-RewardFn = Callable[[str, str, Mapping[str, Any], Any], Tuple[float, Dict[str, Any]]]
+
+@dataclass
+class RewardOutput:
+    reward: float
+    metadata: Dict[str, Any]
 
 
-def get_generated_dafny_code(response: str, original_code: str) -> DafnyFile:
+RewardFn = Callable[[str, str, Dict[str, Any]], RewardOutput]
+
+
+def extract_json_patch(response: str) -> str:
     """
-    Interpret model output, accepting either a JSON patch or full Dafny code.
-
-    JSON patches are applied to the original code to reconstruct the annotated
-    program locally, keeping generations compact.
+    Extract the JSON patch from model output enclosed in <json>...</json> tags.
+    Raises ValueError if tags are missing or malformed.
     """
-    payload = response.strip()
-    if not payload:
-        raise ValueError("Model response was empty; expected Dafny code or patch.")
-
-    edits = try_parse_edits(payload)
-    if edits is not None:
-        updated = apply_edits(original_code, edits)
-        return DafnyFile.from_code(updated)
-
-    return DafnyFile.from_code(payload)
+    match = re.search(r"<json>\s*(.*?)\s*</json>", response, re.DOTALL)
+    if not match:
+        raise ValueError(
+            "Missing or malformed <json>...</json> tags in model response."
+        )
+    return match.group(1).strip()
 
 
-def format_reward_function(response: str) -> float:
+def verify_json_patch_format(patch_str: str) -> DafnyAnnotationList:
     """
-    Reward 1.0 when the output looks like valid Dafny code OR a valid patch.
+    Verify that the provided string is a valid JSON array of DafnyAnnotation objects.
+    Raises ValueError if the format is invalid.
     """
-    stripped = response.strip()
-    if not stripped:
-        return 0.0
-    if try_parse_edits(stripped) is not None:
-        return 0.1
-    forbidden_markers = ("<think", "<answer", "```")
-    return 0.0 if any(marker in stripped for marker in forbidden_markers) else 0.1
+    try:
+        patch = DafnyAnnotationList.model_validate_json(patch_str)
+        return patch
+    except Exception as exc:
+        raise ValueError(f"Invalid JSON patch format: {exc}") from exc
 
 
-def assume_reward_function(original_code: str, modified_code: str) -> float:
+def get_generated_dafny_code(
+    original_code: str, patch: Sequence[DafnyAnnotation]
+) -> DafnyFile:
+    """
+    Apply the annotation patch to the original Dafny code to produce the modified code.
+    Raises ValueError if the patch cannot be applied.
+    """
+
+    updated = apply_edits(original_code, patch)
+    return DafnyFile.from_code(updated)
+
+
+def assume_reward_function(json_path: Sequence[DafnyAnnotation]) -> float:
     """Reward function for whether no new 'assume' statements were introduced."""
-    no_additional_assume = DafnyFile.validate_no_assume(original_code, modified_code)
-    if no_additional_assume:
-        return 0.2
-    return -1.0
-
-
-def deletion_reward_function(original_code: str, modified_code: str) -> float:
-    """Reward function for whether code deletion occurred."""
-    no_deletion = DafnyFile.validate_no_deletion(original_code, modified_code)
-    if no_deletion:
-        return 0.2
-    return -1.0
+    # if it starts with assume, return -1.0
+    for annotation in json_path:
+        if annotation.content.strip().startswith("assume"):
+            return -1.0
+    return 0.2
 
 
 def compile_reward_function(dafny_file: DafnyFile, dafny: Dafny) -> float:
@@ -107,15 +117,6 @@ def verification_reward_function(dafny_file: DafnyFile, dafny: Dafny) -> float:
     return 0.0
 
 
-
-@dataclass
-class RewardOutput:
-    reward: float
-    metadata: Dict[str, Any]
-
-RewardFn = Callable[[str, str, Dict[str, Any]], RewardOutput]
-
-
 def build_reward_function(dafny_binary: Path) -> RewardFn:
     """
     Build a reward function that scores generations using Dafny verification
@@ -128,48 +129,53 @@ def build_reward_function(dafny_binary: Path) -> RewardFn:
         prompt: str, response: str, metadata: Dict[str, Any], end_token: int = 0
     ) -> RewardOutput:
         # TODO: Clean this up, use end token correctly
-        original_code = metadata.get("original_code", prompt)
+        unannotated_code = metadata.get("body")
         reward = 0.0
         reward_metadata = {
-            "compilation": 0.0,
-            "verification": 0.0,
             "format": 0.0,
             "assume": 0.0,
-            "deletion": 0.0,
+            "compilation": 0.0,
+            "verification": 0.0,
         }
 
+        # 1. extract the json array from response (within <json>...</json> tags)
+        # 2. Verify the format of the json. If invalid, return 0 reward.
+        # 3. Apply the patch to the unannotated code to get the generated code
+        # 4. Run the reward functions on the generated code
+
+        json_patch_str: str = extract_json_patch(response)
         try:
-            dafny_file: DafnyFile = get_generated_dafny_code(response, original_code)
+            json_patch = verify_json_patch_format(json_patch_str)
+        except ValueError:
+            print(f"Invalid JSON patch format. {json_patch_str}")
+            return RewardOutput(reward=reward, metadata=reward_metadata)
+        reward += 0.1
+        reward_metadata["format"] = 0.1
+
+        try:
+            dafny_file: DafnyFile = get_generated_dafny_code(
+                unannotated_code, json_patch.root
+            )
         except ValueError as exc:
             print(f"Error interpreting Dafny output: {exc}")
             # Invalid code → no verification, but return formatting score.
-            format_score = format_reward_function(response)
-            reward_metadata["format"] = float(format_score)
-            reward += format_score
             return RewardOutput(reward=reward, metadata=reward_metadata)
 
-        generated_code = dafny_file.get_code() or ""
-        original_code = metadata.get("original_code", prompt)
-
-        # first check if it is formatted
-        format_score = format_reward_function(response)
-        reward += FORMAT_WEIGHT * format_score
-        reward_metadata["format"] = float(format_score)
-        if format_score < 0.1:
+        generated_code = dafny_file.get_code()
+        if generated_code is None:
+            print("Generated DafnyFile has no code.")
             return RewardOutput(reward=reward, metadata=reward_metadata)
+        
 
-        assume_score = assume_reward_function(original_code, generated_code)
+        assume_score = assume_reward_function(json_patch.root)
         reward += ASSUMTION_WEIGHT * assume_score
         reward_metadata["assume"] = float(assume_score)
-
-        deletion_score = deletion_reward_function(original_code, generated_code)
-        reward += DELETION_WEIGHT * deletion_score
-        reward_metadata["deletion"] = float(deletion_score)
+        if assume_score < 0.0:
+            return RewardOutput(reward=reward, metadata=reward_metadata)
 
         compile_score = compile_reward_function(dafny_file, dafny)
         reward += COMPILE_WEIGHT * compile_score
         reward_metadata["compilation"] = float(compile_score)
-
         if compile_score < 1.0:
             return RewardOutput(reward=reward, metadata=reward_metadata)
 

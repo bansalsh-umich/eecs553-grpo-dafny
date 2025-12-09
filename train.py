@@ -25,7 +25,7 @@ from grpo import rollout, update_policy
 from optimizer import MemoryEfficientAdamW
 from qwen2_model import Transformer
 from tokenizer import Tokenizer
-from verification_task import RewardFn, build_reward_function, RL_PROMPT
+from verification_task import RewardFn, build_reward_function, RL_SYSTEM_PROMPT, RL_USER_PROMPT
 from enum import Enum
 
 
@@ -125,10 +125,12 @@ class DafnyAnnotatorDataset(Dataset):
         unimplemented = row.get("unimplemented_body") or ""
         metadata: Dict[str, Any] = {
             "id": row.get("id"),
+            "body": code,
             "unimplemented_body": unimplemented,
         }
+        prompt = RL_SYSTEM_PROMPT + RL_USER_PROMPT.format(dafny_body=code)
         return DafnyAnnotatorDataset.PromptComponents(
-            prompt_text=RL_PROMPT.format(dafny_body=code),
+            prompt_text=prompt,
             metadata=metadata,
         )
 
