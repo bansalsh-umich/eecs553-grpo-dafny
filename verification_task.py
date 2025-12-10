@@ -143,11 +143,16 @@ def build_reward_function(dafny_binary: Path) -> RewardFn:
         # 3. Apply the patch to the unannotated code to get the generated code
         # 4. Run the reward functions on the generated code
 
-        json_patch_str: str = extract_json_patch(response)
+        try:
+            json_patch_str: str = extract_json_patch(response)
+        except ValueError:
+            # print(f"Missing or malformed <json> tags. {response}")
+            return RewardOutput(reward=reward, metadata=reward_metadata)
+
         try:
             json_patch = verify_json_patch_format(json_patch_str)
         except ValueError:
-            print(f"Invalid JSON patch format. {json_patch_str}")
+            # print(f"Invalid JSON patch format. {json_patch_str}")
             return RewardOutput(reward=reward, metadata=reward_metadata)
         reward += 0.1
         reward_metadata["format"] = 0.1

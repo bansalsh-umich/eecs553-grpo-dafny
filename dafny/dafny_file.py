@@ -100,14 +100,14 @@ class Dafny:
                     timeout=timeout_seconds + 5,
                 )
 
-                print(proc.stdout)
+                # print(proc.stdout)
                 return proc.returncode == 0
 
             except subprocess.TimeoutExpired:
-                print(f"Dafny verification timed out after {timeout_seconds} seconds")
+                # print(f"Dafny verification timed out after {timeout_seconds} seconds")
                 return False
             except Exception as e:
-                print(f"Error during Dafny verification: {e}")
+                # print(f"Error during Dafny verification: {e}")
                 return False
 
     def compile_no_verify(self, dafny_file: DafnyFile) -> bool:
@@ -127,13 +127,13 @@ class Dafny:
                 proc = subprocess.run(
                     [str(self.dafny_path), "resolve", str(f.name), "--allow-warnings"],
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
+                    stderr=subprocess.PIPE,
                     text=True,
                 )
 
-                print(proc.stdout)
+                # print(proc.stdout)
                 return proc.returncode == 0
 
             except Exception as e:
-                print(f"Error during Dafny compilation: {e}")
+                # print(f"Error during Dafny compilation: {e}")
                 return False

@@ -3,14 +3,14 @@ model:
   device: "cuda"
   dtype: "bfloat16"
 data:
-  path: "Countdown-Tasks-3to4"
+  path: "data/DafnyBench/dafnybench.parquet"
   test_size: 128
 training:
   random_seed: 1337
-  max_prompt_len: 256
-  max_gen_len: 1024
-  batch_size: 256
-  num_questions_per_batch: 32
+  max_prompt_len: 1024
+  max_gen_len: 512
+  batch_size: 8
+  num_questions_per_batch: 2
   # Number of examples per gradient accumulation step
   micro_batch_size: 2
   max_grad_norm: 1.0
@@ -18,11 +18,13 @@ training:
   weight_decay: 0.0
   betas: [0.9, 0.999]
   ckpt_dir: "ckpt"
-  max_checkpoints_to_keep: 3
+  max_checkpoints_to_keep: 2
   log_dir: "logs"
   skip_unfinished_episodes: false
   ckpt_save_interval: 100
-  resume_from_latest: true
-  eval_interval: 10
+  resume_from_latest: false
+  eval_interval: 500
   # save GPU memory by offloading the optimizer states to CPU
   memory_efficient_adamw: true
+reward:
+  dafny_binary_path: "dafny"

@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import gc
 import numpy as np
 import polars as pl
 import torch
@@ -196,22 +197,26 @@ def _load_checkpoint_if_available(
 ) -> int:
     if not resume:
         return 1
-    ckpt_files = _sorted_checkpoints(ckpt_dir)
-    if not ckpt_files:
+    try:
+        ckpt_files = _sorted_checkpoints(ckpt_dir)
+        if not ckpt_files:
+            return 1
+        latest_ckpt = ckpt_files[-1]
+        checkpoint = torch.load(latest_ckpt, map_location="cpu")
+        model_state = checkpoint.get("model_state_dict")
+        optimizer_state = checkpoint.get("optimizer_state_dict")
+        if model_state is None:
+            # Backward compatibility for checkpoints that only stored the model weights.
+            model_state = checkpoint
+        model.load_state_dict(model_state)
+        if optimizer_state is not None:
+            optimizer.load_state_dict(optimizer_state)
+        start_step = int(checkpoint.get("step", 0)) + 1
+        print(f"Resumed from {latest_ckpt} (step {start_step - 1})")
+        return max(start_step, 1)
+    except Exception as exc:
+        print(f"Failed to load checkpoint from {ckpt_dir}: {exc}")
         return 1
-    latest_ckpt = ckpt_files[-1]
-    checkpoint = torch.load(latest_ckpt, map_location="cpu")
-    model_state = checkpoint.get("model_state_dict")
-    optimizer_state = checkpoint.get("optimizer_state_dict")
-    if model_state is None:
-        # Backward compatibility for checkpoints that only stored the model weights.
-        model_state = checkpoint
-    model.load_state_dict(model_state)
-    if optimizer_state is not None:
-        optimizer.load_state_dict(optimizer_state)
-    start_step = int(checkpoint.get("step", 0)) + 1
-    print(f"Resumed from {latest_ckpt} (step {start_step - 1})")
-    return max(start_step, 1)
 
 
 def evaluate(
@@ -247,7 +252,7 @@ def evaluate(
             dtype=dtype,
         )
         verification_scores.extend(
-            response.reward_components.get("verification_reward", 0.0)
+            response.reward_components.get("verification", 0.0)
             for response in responses
         )
     return float(np.mean(verification_scores)) if verification_scores else 0.0
@@ -340,6 +345,7 @@ def main(config_path: str):
             reward_function=reward_function,
             device=device,
             dtype=dtype,
+            end_text="</json>"
         )
         if config["training"]["skip_unfinished_episodes"]:
             responses = [response for response in responses if response.is_complete]
@@ -363,19 +369,19 @@ def main(config_path: str):
 
         rewards = [response.reward for response in responses]
         format_scores = [
-            response.reward_components.get("format_reward", 0.0)
+            response.reward_components.get("format", 0.0)
             for response in responses
         ]
         verification_scores = [
-            response.reward_components.get("verification_reward", 0.0)
+            response.reward_components.get("verification", 0.0)
             for response in responses
         ]
         assumption_scores = [
-            response.reward_components.get("assumption_reward", 0.0)
+            response.reward_components.get("assumption", 0.0)
             for response in responses
         ]
         deletion_scores = [
-            response.reward_components.get("deletion_reward", 0.0)
+            response.reward_components.get("deletion", 0.0)
             for response in responses
         ]
         num_finished = sum(response.is_complete for response in responses)
@@ -400,6 +406,18 @@ def main(config_path: str):
             f"mean_response_len: {mean_response_len:.2f}, "
             f"entropy: {entropy:.2f}"
         )
+
+        if step % config["training"]["ckpt_save_interval"] == 0:
+            output_file = _save_checkpoint(
+                model=model,
+                optimizer=optimizer,
+                step=step,
+                ckpt_dir=ckpt_dir,
+                max_to_keep=max_checkpoints_to_keep,
+                extra={"config": config},
+            )
+            print(f"Saved checkpoint to {output_file}")
+
         if step % config["training"]["eval_interval"] == 0:
             eval_success_rate = evaluate(
                 model=model,
@@ -430,17 +448,9 @@ def main(config_path: str):
             text = html.escape(response.full_text)
             tb_writer.add_text(f"text_{i}", f"<pre>{text}</pre>", step)
 
-        if step % config["training"]["ckpt_save_interval"] == 0:
-            output_file = _save_checkpoint(
-                model=model,
-                optimizer=optimizer,
-                step=step,
-                ckpt_dir=ckpt_dir,
-                max_to_keep=max_checkpoints_to_keep,
-                extra={"config": config},
-            )
-            print(f"Saved checkpoint to {output_file}")
-
+        gc.collect()
+        torch.cuda.empty_cache()
+        
 
 if __name__ == "__main__":
     parser = ArgumentParser()
