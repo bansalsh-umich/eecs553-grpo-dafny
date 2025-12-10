@@ -110,9 +110,7 @@ class GrpoConfig:
     )
     num_epochs: int = field(
         default=1,
-        metadata={
-            "help": "Number of passes over each batch during the policy update."
-        },
+        metadata={"help": "Number of passes over each batch during the policy update."},
     )
 
     # Reward normalization
@@ -188,9 +186,7 @@ class GrpoConfig:
     )
     gradient_checkpointing: bool = field(
         default=True,
-        metadata={
-            "help": "Enable gradient checkpointing to reduce activation memory."
-        },
+        metadata={"help": "Enable gradient checkpointing to reduce activation memory."},
     )
     log_memory_usage: bool = field(
         default=False,

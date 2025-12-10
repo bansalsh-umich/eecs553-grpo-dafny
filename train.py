@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import html
 import time
 from argparse import ArgumentParser
@@ -5,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import gc
 import numpy as np
 import polars as pl
 import torch
@@ -12,20 +14,20 @@ import yaml
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard.writer import SummaryWriter
 
-from dafny.dafny_file import Dafny
 from dafny.dafny_utils import strip_method_and_lemma_bodies
 from data_types import Minibatch
-from get_data import DEFAULT_SAVE_PATH, load_saved_dafnybench_data
+from get_data import (
+    DEFAULT_SAVE_PATH,
+    load_saved_dafnybench_data,
+    load_dafnybench_data,
+    save_dafnybench_data,
+)
 from grpo import rollout, update_policy
 from optimizer import MemoryEfficientAdamW
 from qwen2_model import Transformer
 from tokenizer import Tokenizer
-from verification_task import (
-    RewardFn,
-    build_reward_function,
-    RL_SYSTEM_MESSAGE,
-    RL_USER_TEMPLATE,
-)
+from verification_task import RewardFn, build_reward_function, RL_SYSTEM_PROMPT, RL_USER_PROMPT
+from enum import Enum
 
 
 def _resolve_dataframe(path: Path) -> pl.DataFrame:
@@ -42,6 +44,14 @@ def _resolve_dataframe(path: Path) -> pl.DataFrame:
         if candidate.exists():
             return load_saved_dafnybench_data(candidate)
 
+    # try to download the data
+    try:
+        data = load_dafnybench_data()
+        save_dafnybench_data(data, path)
+        return data
+    except Exception:
+        pass
+
     raise FileNotFoundError(
         f"Could not locate DafnyBench parquet at {path} or {DEFAULT_SAVE_PATH}"
     )
@@ -56,14 +66,18 @@ def _safe_strip_body(source: Optional[str]) -> Optional[str]:
         return source
 
 
-class DafnyBenchDataset(Dataset):
+class DafnyAnnotatorDataset(Dataset):
     """Torch dataset that prepares DafnyBench prompts for GRPO training."""
+
+    class Split(Enum):
+        TRAIN = "train"
+        TEST = "test"
 
     def __init__(
         self,
         data_path: str,
         tokenizer: Tokenizer,
-        split: str = "train",
+        split: Split,
         test_size: int = 128,
     ):
         super().__init__()
@@ -74,16 +88,17 @@ class DafnyBenchDataset(Dataset):
             raise ValueError(f"No DafnyBench rows found for split '{split}'.")
 
     def _select_split(
-        self, df: pl.DataFrame, split: str, test_size: int
+        self, df: pl.DataFrame, split: Split, test_size: int
     ) -> pl.DataFrame:
+        """Select train or test split from the DataFrame."""
         total_rows = df.height
         if total_rows == 0 or test_size <= 0:
             return df
 
         clamped = min(test_size, total_rows)
-        if split == "train" and clamped < total_rows:
+        if split == DafnyAnnotatorDataset.Split.TRAIN and clamped < total_rows:
             return df.slice(0, total_rows - clamped)
-        if split == "test":
+        if split == DafnyAnnotatorDataset.Split.TEST:
             return df.slice(total_rows - clamped, clamped)
         return df
 
@@ -92,56 +107,34 @@ class DafnyBenchDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         row = self.data.row(idx, named=True)
-        prompt_text, metadata = self._build_prompt(row)
-        tokens = self.tokenizer.tokenize(prompt_text)
+        prompt_components = self._build_prompt(row)
+        tokens = self.tokenizer.tokenize(prompt_components.prompt_text)
         return {
-            "prompt": prompt_text,
+            "prompt": prompt_components.prompt_text,
             "prompt_tokens": tokens.tokens,
             "prompt_token_ids": tokens.ids,
-            "metadata": metadata,
+            "metadata": prompt_components.metadata,
         }
 
-    def _build_prompt(self, row: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
-        snippet, original_code = self._prepare_snippet(row)
-        user_prompt = RL_USER_TEMPLATE.format(
-            dafny_code_snippet=snippet,
-            # annotation_schema=ANNOTATION_PATCH_SCHEMA_JSON,
-        )
-        prompt_text = self.tokenizer.encode_chat(
-            [
-                {"role": "system", "content": RL_SYSTEM_MESSAGE},
-                {"role": "user", "content": user_prompt},
-            ]
-        )
-        metadata = {
+    @dataclass
+    class PromptComponents:
+        prompt_text: str
+        metadata: Dict[str, Any]
+
+    def _build_prompt(self, row: Dict[str, Any]) -> PromptComponents:
+        code = row.get("body") or ""
+        unimplemented = row.get("unimplemented_body") or ""
+        metadata: Dict[str, Any] = {
             "id": row.get("id"),
-            "original_code": original_code or snippet,
+            "body": code,
+            "unimplemented_body": unimplemented,
         }
-        return prompt_text, metadata
-
-    def _prepare_snippet(self, row: Mapping[str, Any]) -> Tuple[str, str]:
-        header = row.get("header")
-        unannotated_body = row.get("body")
-        unimplemented = row.get("unimplemented_body")
-        annotated = row.get("annotated_body")
-
-        primary_body = (
-            unannotated_body
-            or unimplemented
-            or _safe_strip_body(annotated)
-            or annotated
-            or ""
+        prompt = RL_SYSTEM_PROMPT + RL_USER_PROMPT.format(dafny_body=code)
+        return DafnyAnnotatorDataset.PromptComponents(
+            prompt_text=prompt,
+            metadata=metadata,
         )
-        snippet_parts = [
-            part.strip()
-            for part in (header, primary_body)
-            if isinstance(part, str) and part.strip()
-        ]
-        if not snippet_parts and isinstance(annotated, str):
-            snippet_parts = [annotated.strip()]
-        snippet = "\n\n".join(snippet_parts)
-        original_code = unannotated_body or snippet
-        return snippet, original_code
+
 
     @staticmethod
     def collate_fn(
@@ -204,22 +197,26 @@ def _load_checkpoint_if_available(
 ) -> int:
     if not resume:
         return 1
-    ckpt_files = _sorted_checkpoints(ckpt_dir)
-    if not ckpt_files:
+    try:
+        ckpt_files = _sorted_checkpoints(ckpt_dir)
+        if not ckpt_files:
+            return 1
+        latest_ckpt = ckpt_files[-1]
+        checkpoint = torch.load(latest_ckpt, map_location="cpu")
+        model_state = checkpoint.get("model_state_dict")
+        optimizer_state = checkpoint.get("optimizer_state_dict")
+        if model_state is None:
+            # Backward compatibility for checkpoints that only stored the model weights.
+            model_state = checkpoint
+        model.load_state_dict(model_state)
+        if optimizer_state is not None:
+            optimizer.load_state_dict(optimizer_state)
+        start_step = int(checkpoint.get("step", 0)) + 1
+        print(f"Resumed from {latest_ckpt} (step {start_step - 1})")
+        return max(start_step, 1)
+    except Exception as exc:
+        print(f"Failed to load checkpoint from {ckpt_dir}: {exc}")
         return 1
-    latest_ckpt = ckpt_files[-1]
-    checkpoint = torch.load(latest_ckpt, map_location="cpu")
-    model_state = checkpoint.get("model_state_dict")
-    optimizer_state = checkpoint.get("optimizer_state_dict")
-    if model_state is None:
-        # Backward compatibility for checkpoints that only stored the model weights.
-        model_state = checkpoint
-    model.load_state_dict(model_state)
-    if optimizer_state is not None:
-        optimizer.load_state_dict(optimizer_state)
-    start_step = int(checkpoint.get("step", 0)) + 1
-    print(f"Resumed from {latest_ckpt} (step {start_step - 1})")
-    return max(start_step, 1)
 
 
 def evaluate(
@@ -228,7 +225,7 @@ def evaluate(
     device: torch.device,
     dtype: torch.dtype,
     config: Mapping[str, Any],
-    dataset: DafnyBenchDataset,
+    dataset: DafnyAnnotatorDataset,
     reward_function: RewardFn,
 ) -> float:
     generator = torch.Generator(device=device)
@@ -236,7 +233,7 @@ def evaluate(
     dataloader = DataLoader(
         dataset,
         shuffle=False,
-        collate_fn=DafnyBenchDataset.collate_fn,
+        collate_fn=DafnyAnnotatorDataset.collate_fn,
         generator=generator,
         batch_size=batch_size,
         drop_last=False,
@@ -255,7 +252,7 @@ def evaluate(
             dtype=dtype,
         )
         verification_scores.extend(
-            response.reward_components.get("verification_reward", 0.0)
+            response.reward_components.get("verification", 0.0)
             for response in responses
         )
     return float(np.mean(verification_scores)) if verification_scores else 0.0
@@ -292,13 +289,13 @@ def main(config_path: str):
     tokenizer = Tokenizer(str(pretrained_model_path / "tokenizer.json"))
 
     data_path = config["data"]["path"]
-    train_dataset = DafnyBenchDataset(
+    train_dataset = DafnyAnnotatorDataset(
         data_path=data_path,
         tokenizer=tokenizer,
         split="train",
         test_size=config["data"]["test_size"],
     )
-    test_dataset = DafnyBenchDataset(
+    test_dataset = DafnyAnnotatorDataset(
         data_path=data_path,
         tokenizer=tokenizer,
         split="test",
@@ -308,7 +305,7 @@ def main(config_path: str):
     train_dataloader = DataLoader(
         train_dataset,
         shuffle=True,
-        collate_fn=DafnyBenchDataset.collate_fn,
+        collate_fn=DafnyAnnotatorDataset.collate_fn,
         generator=generator,
         batch_size=NUM_QUESTIONS_PER_BATCH,
         drop_last=False,
@@ -348,6 +345,7 @@ def main(config_path: str):
             reward_function=reward_function,
             device=device,
             dtype=dtype,
+            end_text="</json>"
         )
         if config["training"]["skip_unfinished_episodes"]:
             responses = [response for response in responses if response.is_complete]
@@ -371,19 +369,19 @@ def main(config_path: str):
 
         rewards = [response.reward for response in responses]
         format_scores = [
-            response.reward_components.get("format_reward", 0.0)
+            response.reward_components.get("format", 0.0)
             for response in responses
         ]
         verification_scores = [
-            response.reward_components.get("verification_reward", 0.0)
+            response.reward_components.get("verification", 0.0)
             for response in responses
         ]
         assumption_scores = [
-            response.reward_components.get("assumption_reward", 0.0)
+            response.reward_components.get("assumption", 0.0)
             for response in responses
         ]
         deletion_scores = [
-            response.reward_components.get("deletion_reward", 0.0)
+            response.reward_components.get("deletion", 0.0)
             for response in responses
         ]
         num_finished = sum(response.is_complete for response in responses)
@@ -408,6 +406,18 @@ def main(config_path: str):
             f"mean_response_len: {mean_response_len:.2f}, "
             f"entropy: {entropy:.2f}"
         )
+
+        if step % config["training"]["ckpt_save_interval"] == 0:
+            output_file = _save_checkpoint(
+                model=model,
+                optimizer=optimizer,
+                step=step,
+                ckpt_dir=ckpt_dir,
+                max_to_keep=max_checkpoints_to_keep,
+                extra={"config": config},
+            )
+            print(f"Saved checkpoint to {output_file}")
+
         if step % config["training"]["eval_interval"] == 0:
             eval_success_rate = evaluate(
                 model=model,
@@ -438,17 +448,9 @@ def main(config_path: str):
             text = html.escape(response.full_text)
             tb_writer.add_text(f"text_{i}", f"<pre>{text}</pre>", step)
 
-        if step % config["training"]["ckpt_save_interval"] == 0:
-            output_file = _save_checkpoint(
-                model=model,
-                optimizer=optimizer,
-                step=step,
-                ckpt_dir=ckpt_dir,
-                max_to_keep=max_checkpoints_to_keep,
-                extra={"config": config},
-            )
-            print(f"Saved checkpoint to {output_file}")
-
+        gc.collect()
+        torch.cuda.empty_cache()
+        
 
 if __name__ == "__main__":
     parser = ArgumentParser()

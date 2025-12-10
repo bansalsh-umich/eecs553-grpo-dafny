@@ -3,14 +3,14 @@ model:
   device: "cuda"
   dtype: "bfloat16"
 data:
-  path: "Countdown-Tasks-3to4"
+  path: "data/DafnyBench/dafnybench.parquet"
   test_size: 128
 training:
-  random_seed: 1337
-  max_prompt_len: 256
-  max_gen_len: 1024
+  random_seed: 88782
+  max_prompt_len: 4096
+  max_gen_len: 4096
   batch_size: 256
-  num_questions_per_batch: 32
+  num_questions_per_batch: 4
   # Number of examples per gradient accumulation step
   micro_batch_size: 2
   max_grad_norm: 1.0

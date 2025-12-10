@@ -2,7 +2,7 @@ import dataclasses
 import gc
 import math
 from collections import defaultdict
-from typing import Any, Mapping, Sequence, Tuple, Dict, List
+from typing import Any, Mapping, Optional, Sequence, Tuple, Dict, List
 
 import numpy as np
 import torch
@@ -11,49 +11,49 @@ from data_types import Response, Minibatch
 from qwen2_model import Transformer
 from tokenizer import Tokenizer
 
-from verification_task import RewardFn
+from verification_task import RewardFn, RewardOutput
 
 
-def _coerce_reward_output(
-    reward_output: Any,
-) -> Tuple[float, Dict[str, Any]]:
-    """Normalize reward function outputs into (reward, info) form.
+# def _coerce_reward_output(
+#     reward_output: Any,
+# ) -> Tuple[float, Dict[str, Any]]:
+#     """Normalize reward function outputs into (reward, info) form.
 
-    TODO: make this function unnecessary by fixing reward_function return type
-    """
-    reward_value: float
-    reward_info: Dict[str, Any]
-    if isinstance(reward_output, tuple) and len(reward_output) == 2:
-        reward_value = float(reward_output[0])
-        reward_info = dict(reward_output[1] or {})
-    elif isinstance(reward_output, dict):
-        reward_value = float(reward_output.get("reward", 0.0))
-        reward_info = dict(reward_output.get("reward_info", {}))
-        # If reward_info empty but dict contains raw metrics, reuse them.
-        if not reward_info:
-            reward_info = {
-                k: v
-                for k, v in reward_output.items()
-                if k not in {"reward", "reward_info"}
-            }
-    else:
-        raise TypeError(
-            "Reward function must return either (value, info) tuple or "
-            "a dict containing 'reward'/'reward_info' keys."
-        )
+#     TODO: make this function unnecessary by fixing reward_function return type
+#     """
+#     reward_value: float
+#     reward_info: Dict[str, Any]
+#     if isinstance(reward_output, tuple) and len(reward_output) == 2:
+#         reward_value = float(reward_output[0])
+#         reward_info = dict(reward_output[1] or {})
+#     elif isinstance(reward_output, dict):
+#         reward_value = float(reward_output.get("reward", 0.0))
+#         reward_info = dict(reward_output.get("reward_info", {}))
+#         # If reward_info empty but dict contains raw metrics, reuse them.
+#         if not reward_info:
+#             reward_info = {
+#                 k: v
+#                 for k, v in reward_output.items()
+#                 if k not in {"reward", "reward_info"}
+#             }
+#     else:
+#         raise TypeError(
+#             "Reward function must return either (value, info) tuple or "
+#             "a dict containing 'reward'/'reward_info' keys."
+#         )
 
-    # Ensure expected component names are always populated for logging.
-    if "verification_reward" not in reward_info:
-        reward_info["verification_reward"] = reward_info.get("verification", 0.0)
-    if "format_reward" not in reward_info:
-        reward_info["format_reward"] = reward_info.get("format", 0.0)
-    if "assumption_reward" not in reward_info:
-        reward_info["assumption_reward"] = reward_info.get("assume", 0.0)
-    if "deletion_reward" not in reward_info:
-        reward_info["deletion_reward"] = reward_info.get("deletion", 0.0)
-    if "compilation_reward" not in reward_info and "compilation" in reward_info:
-        reward_info["compilation_reward"] = reward_info.get("compilation", 0.0)
-    return reward_value, reward_info
+#     # Ensure expected component names are always populated for logging.
+#     if "verification_reward" not in reward_info:
+#         reward_info["verification_reward"] = reward_info.get("verification", 0.0)
+#     if "format_reward" not in reward_info:
+#         reward_info["format_reward"] = reward_info.get("format", 0.0)
+#     if "assumption_reward" not in reward_info:
+#         reward_info["assumption_reward"] = reward_info.get("assume", 0.0)
+#     if "deletion_reward" not in reward_info:
+#         reward_info["deletion_reward"] = reward_info.get("deletion", 0.0)
+#     if "compilation_reward" not in reward_info and "compilation" in reward_info:
+#         reward_info["compilation_reward"] = reward_info.get("compilation", 0.0)
+#     return reward_value, reward_info
 
 
 @torch.no_grad()
@@ -67,6 +67,7 @@ def rollout(
     reward_function: RewardFn,
     device: torch.device,
     dtype: torch.dtype,
+    end_text: Optional[str] = None,
 ) -> List[Response]:
     end_token = tokenizer.eos_token
     end_token_id = tokenizer.eos_token_id
@@ -122,6 +123,7 @@ def rollout(
     model.del_kv_cache()
     gc.collect()
     torch.cuda.empty_cache()
+
     is_finished_list = is_finished.tolist()
     tokens_list = tokens.tolist()
 
@@ -137,13 +139,16 @@ def rollout(
                     : generated_token_ids.index(pad_token_id)
                 ]
             generated_text = tokenizer.detokenize(generated_token_ids)
-            reward_output = reward_function(
+
+            if end_text is not None and end_text in generated_text:
+                generated_text = generated_text.split(end_text)[0] + end_text
+
+            reward_output: RewardOutput = reward_function(
                 prompt=batch.prompts[i],
                 response=generated_text,
                 metadata=batch_metadata[i],
                 end_token=end_token,
             )
-            reward_value, reward_info = _coerce_reward_output(reward_output)
             response = Response(
                 prompt=batch.prompts[i],
                 full_text=batch.prompts[i] + generated_text,
@@ -152,8 +157,8 @@ def rollout(
                 prompt_tokens=batch.prompt_tokens[i],
                 generated_token_ids=generated_token_ids,
                 is_complete=is_finished_list[idx],
-                reward=reward_value,
-                reward_components=reward_info,
+                reward=reward_output.reward,
+                reward_components=reward_output.metadata,
             )
             responses.append(response)
     # clear the output line
