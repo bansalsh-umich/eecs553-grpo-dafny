@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import html
+import logging
 import time
 from argparse import ArgumentParser
 from datetime import datetime
@@ -7,7 +8,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import gc
+import os
 import numpy as np
+
 import polars as pl
 import torch
 import yaml
@@ -26,8 +29,51 @@ from grpo import rollout, update_policy
 from optimizer import MemoryEfficientAdamW
 from qwen2_model import Transformer
 from tokenizer import Tokenizer
-from verification_task import RewardFn, build_reward_function, RL_SYSTEM_PROMPT, RL_USER_PROMPT
+from verification_task import (
+    RewardFn,
+    build_reward_function,
+    RL_SYSTEM_PROMPT,
+    RL_USER_PROMPT,
+)
 from enum import Enum
+
+
+# Set CUDA memory allocation config to reduce fragmentation
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+
+def _setup_logging(log_dir: str = "log") -> logging.Logger:
+    """Set up logging to a new numbered log file."""
+    log_path = Path(log_dir)
+    log_path.mkdir(parents=True, exist_ok=True)
+
+    # Find the next available log number
+    existing_logs = list(log_path.glob("training_*.log"))
+    if existing_logs:
+        numbers = []
+        for log_file in existing_logs:
+            try:
+                num = int(log_file.stem.split("_")[1])
+                numbers.append(num)
+            except (IndexError, ValueError):
+                continue
+        next_num = max(numbers) + 1 if numbers else 0
+    else:
+        next_num = 0
+
+    log_file = log_path / f"training_{next_num}.log"
+
+    logger = logging.getLogger("train")
+    logger.setLevel(logging.INFO)
+
+    # File handler
+    file_handler = logging.FileHandler(log_file)
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(logging.Formatter("%(asctime)s - %(message)s"))
+    logger.addHandler(file_handler)
+
+    print(f"Logging to {log_file}")
+    return logger
 
 
 def _resolve_dataframe(path: Path) -> pl.DataFrame:
@@ -134,7 +180,6 @@ class DafnyAnnotatorDataset(Dataset):
             prompt_text=prompt,
             metadata=metadata,
         )
-
 
     @staticmethod
     def collate_fn(
@@ -262,6 +307,9 @@ def main(config_path: str):
     with open(config_path, "r") as f:
         config = yaml.safe_load(f)
 
+    logger = _setup_logging()
+    logger.info(f"Config: {config_path}")
+
     pretrained_model_path = Path(config["model"]["pretrained_model_path"])
     device = torch.device(config["model"]["device"])
     dtype_map = {
@@ -335,32 +383,42 @@ def main(config_path: str):
 
     for step, (batch, metadata) in enumerate(train_dataloader, start=start_step):
         print(f"\rStep {step}", flush=True, end="")
-        responses = rollout(
-            model=model,
-            tokenizer=tokenizer,
-            batch=batch,
-            batch_metadata=metadata,
-            max_gen_len=config["training"]["max_gen_len"],
-            num_answer_per_question=NUM_ANSWERS_PER_QUESTION,
-            reward_function=reward_function,
-            device=device,
-            dtype=dtype,
-            end_text="</json>"
-        )
-        if config["training"]["skip_unfinished_episodes"]:
-            responses = [response for response in responses if response.is_complete]
-        if not responses:
+        try:
+            responses = rollout(
+                model=model,
+                tokenizer=tokenizer,
+                batch=batch,
+                batch_metadata=metadata,
+                max_gen_len=config["training"]["max_gen_len"],
+                num_answer_per_question=NUM_ANSWERS_PER_QUESTION,
+                reward_function=reward_function,
+                device=device,
+                dtype=dtype,
+                end_text="</json>",
+            )
+            if config["training"]["skip_unfinished_episodes"]:
+                responses = [response for response in responses if response.is_complete]
+            if not responses:
+                continue
+            results = update_policy(
+                model=model,
+                optimizer=optimizer,
+                responses=responses,
+                micro_batch_size=config["training"]["micro_batch_size"],
+                pad_token_id=tokenizer.pad_token_id,
+                max_grad_norm=config["training"]["max_grad_norm"],
+                device=device,
+                dtype=dtype,
+            )
+        except torch.cuda.OutOfMemoryError:
+            skipped_ids = [m.get("id", "unknown") for m in metadata]
+            oom_msg = f"CUDA OOM at step {step}, skipping batch. Skipped sample IDs: {skipped_ids}"
+            print(f"\n{oom_msg}")
+            logger.warning(oom_msg)
+            gc.collect()
+            torch.cuda.empty_cache()
+            optimizer.zero_grad(set_to_none=True)
             continue
-        results = update_policy(
-            model=model,
-            optimizer=optimizer,
-            responses=responses,
-            micro_batch_size=config["training"]["micro_batch_size"],
-            pad_token_id=tokenizer.pad_token_id,
-            max_grad_norm=config["training"]["max_grad_norm"],
-            device=device,
-            dtype=dtype,
-        )
         if device.type == "cuda":
             torch.cuda.synchronize()
         end_time = time.time()
@@ -369,20 +427,17 @@ def main(config_path: str):
 
         rewards = [response.reward for response in responses]
         format_scores = [
-            response.reward_components.get("format", 0.0)
-            for response in responses
+            response.reward_components.get("format", 0.0) for response in responses
         ]
         verification_scores = [
             response.reward_components.get("verification", 0.0)
             for response in responses
         ]
         assumption_scores = [
-            response.reward_components.get("assumption", 0.0)
-            for response in responses
+            response.reward_components.get("assumption", 0.0) for response in responses
         ]
         deletion_scores = [
-            response.reward_components.get("deletion", 0.0)
-            for response in responses
+            response.reward_components.get("deletion", 0.0) for response in responses
         ]
         num_finished = sum(response.is_complete for response in responses)
         mean_reward = float(np.mean(rewards))
@@ -398,14 +453,16 @@ def main(config_path: str):
         mean_response_len = np.mean(
             [len(response.generated_token_ids) for response in responses]
         )
-        print(
-            f"\rStep {step}, mean_reward: {mean_reward:.2f}, "
-            f"verification_rate: {verification_rate:.2f}, "
-            f"grad_norm: {grad_norm:.2f}, duration: {duration:.2f}, "
-            f"num_finished_responses: {num_finished}, "
-            f"mean_response_len: {mean_response_len:.2f}, "
-            f"entropy: {entropy:.2f}"
+        step_msg = (
+            f"step={step}, mean_reward={mean_reward:.4f}, std_reward={std_reward:.4f}, "
+            f"verification_rate={verification_rate:.4f}, format_reward={format_reward:.4f}, "
+            f"assumption_reward={assumption_reward:.4f}, deletion_reward={deletion_reward:.4f}, "
+            f"loss={loss:.4f}, grad_norm={grad_norm:.4f}, entropy={entropy:.4f}, "
+            f"lr={lr:.6f}, duration={duration:.2f}, "
+            f"num_finished={num_finished}, mean_response_len={mean_response_len:.2f}"
         )
+        print(step_msg)
+        logger.info(step_msg)
 
         if step % config["training"]["ckpt_save_interval"] == 0:
             output_file = _save_checkpoint(
@@ -417,6 +474,7 @@ def main(config_path: str):
                 extra={"config": config},
             )
             print(f"Saved checkpoint to {output_file}")
+            logger.info(f"checkpoint_saved={output_file}, step={step}")
 
         if step % config["training"]["eval_interval"] == 0:
             eval_success_rate = evaluate(
@@ -429,6 +487,9 @@ def main(config_path: str):
                 reward_function=reward_function,
             )
             print(f"\rEval verification rate: {eval_success_rate:.2f}" + " " * 100)
+            logger.info(
+                f"eval, step={step}, eval_verification_rate={eval_success_rate:.4f}"
+            )
             tb_writer.add_scalar("success_rate/eval", eval_success_rate, step)
 
         tb_writer.add_scalar("loss", loss, step)
@@ -450,7 +511,7 @@ def main(config_path: str):
 
         gc.collect()
         torch.cuda.empty_cache()
-        
+
 
 if __name__ == "__main__":
     parser = ArgumentParser()
