@@ -382,7 +382,13 @@ def main(config_path: str):
     start_time = time.time()
 
     DEFAULT_NUM_EPOCHS = 8
-    num_epochs = config["training"]["num_epochs"] | DEFAULT_NUM_EPOCHS
+    if "num_epochs" in config["training"]:
+        num_epochs = config["training"]["num_epochs"]
+    else:
+        num_epochs = DEFAULT_NUM_EPOCHS
+        print(
+            f"'num_epochs' not specified in config; defaulting to {DEFAULT_NUM_EPOCHS} epochs."
+        )
 
     for epoch in range(num_epochs):
         print(f"Starting epoch {epoch + 1}/{num_epochs}")
