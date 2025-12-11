@@ -381,136 +381,171 @@ def main(config_path: str):
     )
     start_time = time.time()
 
-    for step, (batch, metadata) in enumerate(train_dataloader, start=start_step):
-        print(f"\rStep {step}", flush=True, end="")
-        try:
-            responses = rollout(
-                model=model,
-                tokenizer=tokenizer,
-                batch=batch,
-                batch_metadata=metadata,
-                max_gen_len=config["training"]["max_gen_len"],
-                num_answer_per_question=NUM_ANSWERS_PER_QUESTION,
-                reward_function=reward_function,
-                device=device,
-                dtype=dtype,
-                end_text="</json>",
-            )
-            if config["training"]["skip_unfinished_episodes"]:
-                responses = [response for response in responses if response.is_complete]
-            if not responses:
+    DEFAULT_NUM_EPOCHS = 8
+    num_epochs = config["training"]["num_epochs"] | DEFAULT_NUM_EPOCHS
+
+    for epoch in range(num_epochs):
+        print(f"Starting epoch {epoch + 1}/{num_epochs}")
+        start_step = start_step if epoch == 0 else 1
+        for step, (batch, metadata) in enumerate(train_dataloader, start=start_step):
+            step = epoch * len(train_dataloader) + step
+            print(f"\rStep {step}", flush=True, end="")
+            try:
+                responses = rollout(
+                    model=model,
+                    tokenizer=tokenizer,
+                    batch=batch,
+                    batch_metadata=metadata,
+                    max_gen_len=config["training"]["max_gen_len"],
+                    num_answer_per_question=NUM_ANSWERS_PER_QUESTION,
+                    reward_function=reward_function,
+                    device=device,
+                    dtype=dtype,
+                    end_text="</json>",
+                )
+                if config["training"]["skip_unfinished_episodes"]:
+                    responses = [response for response in responses if response.is_complete]
+                if not responses:
+                    continue
+                results = update_policy(
+                    model=model,
+                    optimizer=optimizer,
+                    responses=responses,
+                    micro_batch_size=config["training"]["micro_batch_size"],
+                    pad_token_id=tokenizer.pad_token_id,
+                    max_grad_norm=config["training"]["max_grad_norm"],
+                    device=device,
+                    dtype=dtype,
+                )
+            except torch.cuda.OutOfMemoryError:
+                skipped_ids = [m.get("id", "unknown") for m in metadata]
+                oom_msg = f"CUDA OOM at step {step}, skipping batch. Skipped sample IDs: {skipped_ids}"
+                print(f"\n{oom_msg}")
+                logger.warning(oom_msg)
+                gc.collect()
+                torch.cuda.empty_cache()
+                optimizer.zero_grad(set_to_none=True)
                 continue
-            results = update_policy(
-                model=model,
-                optimizer=optimizer,
-                responses=responses,
-                micro_batch_size=config["training"]["micro_batch_size"],
-                pad_token_id=tokenizer.pad_token_id,
-                max_grad_norm=config["training"]["max_grad_norm"],
-                device=device,
-                dtype=dtype,
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            end_time = time.time()
+            duration = end_time - start_time
+            start_time = end_time
+
+            rewards = [response.reward for response in responses]
+            format_scores = [
+                response.reward_components.get("format", 0.0) for response in responses
+            ]
+            verification_scores = [
+                response.reward_components.get("verification", 0.0)
+                for response in responses
+            ]
+            assumption_scores = [
+                response.reward_components.get("assumption", 0.0) for response in responses
+            ]
+            deletion_scores = [
+                response.reward_components.get("deletion", 0.0) for response in responses
+            ]
+            num_finished = sum(response.is_complete for response in responses)
+            mean_reward = float(np.mean(rewards))
+            std_reward = float(np.std(rewards))
+            verification_rate = float(np.mean(verification_scores))
+            format_reward = float(np.mean(format_scores))
+            assumption_reward = float(np.mean(assumption_scores))
+            deletion_reward = float(np.mean(deletion_scores))
+            grad_norm = results["grad_norm"]
+            entropy = results["entropy"]
+            lr = optimizer.param_groups[0]["lr"]
+            loss = results["loss"]
+            mean_response_len = np.mean(
+                [len(response.generated_token_ids) for response in responses]
             )
-        except torch.cuda.OutOfMemoryError:
-            skipped_ids = [m.get("id", "unknown") for m in metadata]
-            oom_msg = f"CUDA OOM at step {step}, skipping batch. Skipped sample IDs: {skipped_ids}"
-            print(f"\n{oom_msg}")
-            logger.warning(oom_msg)
+            step_msg = (
+                f"step={step}, mean_reward={mean_reward:.4f}, std_reward={std_reward:.4f}, "
+                f"verification_rate={verification_rate:.4f}, format_reward={format_reward:.4f}, "
+                f"assumption_reward={assumption_reward:.4f}, deletion_reward={deletion_reward:.4f}, "
+                f"loss={loss:.4f}, grad_norm={grad_norm:.4f}, entropy={entropy:.4f}, "
+                f"lr={lr:.6f}, duration={duration:.2f}, "
+                f"num_finished={num_finished}, mean_response_len={mean_response_len:.2f}"
+            )
+            print(step_msg)
+            logger.info(step_msg)
+
+            if step % config["training"]["ckpt_save_interval"] == 0:
+                output_file = _save_checkpoint(
+                    model=model,
+                    optimizer=optimizer,
+                    step=step,
+                    ckpt_dir=ckpt_dir,
+                    max_to_keep=max_checkpoints_to_keep,
+                    extra={"config": config},
+                )
+                print(f"Saved checkpoint to {output_file}")
+                logger.info(f"checkpoint_saved={output_file}, step={step}")
+
+            if step % config["training"]["eval_interval"] == 0:
+                print("Evaluation Interval is Ignored: We evaluate once per epoch.")
+                # eval_success_rate = evaluate(
+                #     model=model,
+                #     tokenizer=tokenizer,
+                #     device=device,
+                #     dtype=dtype,
+                #     config=config,
+                #     dataset=test_dataset,
+                #     reward_function=reward_function,
+                # )
+                # print(f"\rEval verification rate: {eval_success_rate:.2f}" + " " * 100)
+                # logger.info(
+                #     f"eval, step={step}, eval_verification_rate={eval_success_rate:.4f}"
+                # )
+                # tb_writer.add_scalar("success_rate/eval", eval_success_rate, step)
+
+            tb_writer.add_scalar("loss", loss, step)
+            tb_writer.add_scalar("mean_reward", mean_reward, step)
+            tb_writer.add_scalar("std_reward", std_reward, step)
+            tb_writer.add_scalar("success_rate/train", verification_rate, step)
+            tb_writer.add_scalar("format_reward", format_reward, step)
+            tb_writer.add_scalar("assumption_reward", assumption_reward, step)
+            tb_writer.add_scalar("deletion_reward", deletion_reward, step)
+            tb_writer.add_scalar("grad_norm", grad_norm, step)
+            tb_writer.add_scalar("duration", duration, step)
+            tb_writer.add_scalar("num_finished_responses", num_finished, step)
+            tb_writer.add_scalar("learning_rate", lr, step)
+            tb_writer.add_scalar("mean_response_len", mean_response_len, step)
+            tb_writer.add_scalar("entropy", entropy, step)
+            for i, response in enumerate(responses):
+                text = html.escape(response.full_text)
+                tb_writer.add_text(f"text_{i}", f"<pre>{text}</pre>", step)
+
             gc.collect()
             torch.cuda.empty_cache()
-            optimizer.zero_grad(set_to_none=True)
-            continue
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        end_time = time.time()
-        duration = end_time - start_time
-        start_time = end_time
-
-        rewards = [response.reward for response in responses]
-        format_scores = [
-            response.reward_components.get("format", 0.0) for response in responses
-        ]
-        verification_scores = [
-            response.reward_components.get("verification", 0.0)
-            for response in responses
-        ]
-        assumption_scores = [
-            response.reward_components.get("assumption", 0.0) for response in responses
-        ]
-        deletion_scores = [
-            response.reward_components.get("deletion", 0.0) for response in responses
-        ]
-        num_finished = sum(response.is_complete for response in responses)
-        mean_reward = float(np.mean(rewards))
-        std_reward = float(np.std(rewards))
-        verification_rate = float(np.mean(verification_scores))
-        format_reward = float(np.mean(format_scores))
-        assumption_reward = float(np.mean(assumption_scores))
-        deletion_reward = float(np.mean(deletion_scores))
-        grad_norm = results["grad_norm"]
-        entropy = results["entropy"]
-        lr = optimizer.param_groups[0]["lr"]
-        loss = results["loss"]
-        mean_response_len = np.mean(
-            [len(response.generated_token_ids) for response in responses]
+        step = (epoch + 1) * len(train_dataloader)
+        output_file = _save_checkpoint(
+            model=model,
+            optimizer=optimizer,
+            step=step,
+            ckpt_dir=ckpt_dir,
+            max_to_keep=max_checkpoints_to_keep,
+            extra={"config": config},
         )
-        step_msg = (
-            f"step={step}, mean_reward={mean_reward:.4f}, std_reward={std_reward:.4f}, "
-            f"verification_rate={verification_rate:.4f}, format_reward={format_reward:.4f}, "
-            f"assumption_reward={assumption_reward:.4f}, deletion_reward={deletion_reward:.4f}, "
-            f"loss={loss:.4f}, grad_norm={grad_norm:.4f}, entropy={entropy:.4f}, "
-            f"lr={lr:.6f}, duration={duration:.2f}, "
-            f"num_finished={num_finished}, mean_response_len={mean_response_len:.2f}"
+        print(f"Saved checkpoint to {output_file}")
+        logger.info(f"checkpoint_saved={output_file}, step={step}")
+
+        eval_success_rate = evaluate(
+            model=model,
+            tokenizer=tokenizer,
+            device=device,
+            dtype=dtype,
+            config=config,
+            dataset=test_dataset,
+            reward_function=reward_function,
         )
-        print(step_msg)
-        logger.info(step_msg)
-
-        if step % config["training"]["ckpt_save_interval"] == 0:
-            output_file = _save_checkpoint(
-                model=model,
-                optimizer=optimizer,
-                step=step,
-                ckpt_dir=ckpt_dir,
-                max_to_keep=max_checkpoints_to_keep,
-                extra={"config": config},
-            )
-            print(f"Saved checkpoint to {output_file}")
-            logger.info(f"checkpoint_saved={output_file}, step={step}")
-
-        if step % config["training"]["eval_interval"] == 0:
-            eval_success_rate = evaluate(
-                model=model,
-                tokenizer=tokenizer,
-                device=device,
-                dtype=dtype,
-                config=config,
-                dataset=test_dataset,
-                reward_function=reward_function,
-            )
-            print(f"\rEval verification rate: {eval_success_rate:.2f}" + " " * 100)
-            logger.info(
-                f"eval, step={step}, eval_verification_rate={eval_success_rate:.4f}"
-            )
-            tb_writer.add_scalar("success_rate/eval", eval_success_rate, step)
-
-        tb_writer.add_scalar("loss", loss, step)
-        tb_writer.add_scalar("mean_reward", mean_reward, step)
-        tb_writer.add_scalar("std_reward", std_reward, step)
-        tb_writer.add_scalar("success_rate/train", verification_rate, step)
-        tb_writer.add_scalar("format_reward", format_reward, step)
-        tb_writer.add_scalar("assumption_reward", assumption_reward, step)
-        tb_writer.add_scalar("deletion_reward", deletion_reward, step)
-        tb_writer.add_scalar("grad_norm", grad_norm, step)
-        tb_writer.add_scalar("duration", duration, step)
-        tb_writer.add_scalar("num_finished_responses", num_finished, step)
-        tb_writer.add_scalar("learning_rate", lr, step)
-        tb_writer.add_scalar("mean_response_len", mean_response_len, step)
-        tb_writer.add_scalar("entropy", entropy, step)
-        for i, response in enumerate(responses):
-            text = html.escape(response.full_text)
-            tb_writer.add_text(f"text_{i}", f"<pre>{text}</pre>", step)
-
-        gc.collect()
-        torch.cuda.empty_cache()
+        print(f"\rEval verification rate: {eval_success_rate:.2f}" + " " * 100)
+        logger.info(
+            f"eval, step={step}, eval_verification_rate={eval_success_rate:.4f}"
+        )
+        tb_writer.add_scalar("success_rate/eval", eval_success_rate, step)
+        
 
 
 if __name__ == "__main__":

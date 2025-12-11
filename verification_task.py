@@ -39,11 +39,10 @@ SFT_USER_TEMPLATE = (
     "Output only the full Dafny code."
 )
 
-FORMAT_WEIGHT = 0.1
-COMPILE_WEIGHT = 2.0
+FORMAT_WEIGHT = 0.3
+COMPILE_WEIGHT = 1.0
 VERIFICATION_WEIGHT = 3.0
 ASSUMTION_WEIGHT = 1.0
-DELETION_WEIGHT = 1.0
 
 
 @dataclass
@@ -98,7 +97,7 @@ def assume_reward_function(json_path: Sequence[DafnyAnnotation]) -> float:
     for annotation in json_path:
         if annotation.content.strip().startswith("assume"):
             return -1.0
-    return 0.2
+    return 0.0
 
 
 def compile_reward_function(dafny_file: DafnyFile, dafny: Dafny) -> float:
@@ -129,7 +128,7 @@ def build_reward_function(dafny_binary: Path) -> RewardFn:
         prompt: str, response: str, metadata: Dict[str, Any], end_token: int = 0
     ) -> RewardOutput:
         # TODO: Clean this up, use end token correctly
-        unannotated_code = metadata.get("body")
+        unannotated_code: str = metadata.get("body") # type: ignore
         reward = 0.0
         reward_metadata = {
             "format": 0.0,
@@ -154,8 +153,8 @@ def build_reward_function(dafny_binary: Path) -> RewardFn:
         except ValueError:
             # print(f"Invalid JSON patch format. {json_patch_str}")
             return RewardOutput(reward=reward, metadata=reward_metadata)
-        reward += 0.1
-        reward_metadata["format"] = 0.1
+        reward += FORMAT_WEIGHT
+        reward_metadata["format"] = FORMAT_WEIGHT
 
         try:
             dafny_file: DafnyFile = get_generated_dafny_code(
